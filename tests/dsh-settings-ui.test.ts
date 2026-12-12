@@ -467,6 +467,8 @@ const tick = (): Promise<void> => new Promise<void>((r) => setTimeout(r, 0));
 const htmlOk = () => ({ ok: true, headers: { get: (_k: string) => "text/html; charset=utf-8" } });
 
 type Face = { inject: string[]; apply: (ctx: unknown) => void };
+type ClientDictionaries = Record<"zh" | "en" | "ru", Record<string, string>>;
+type ClientLocale = { active?: string; dictionary: keyof ClientDictionaries };
 
 type Mounted = {
     component: () => unknown;
@@ -476,7 +478,7 @@ type Mounted = {
     inject: string[];
     slotsOrder: string[];
     optionsBySlot: Map<string, Record<string, unknown>>;
-    dicts: Record<string, { zh: Record<string, string>; en: Record<string, string> }>;
+    dicts: Record<string, ClientDictionaries>;
 };
 
 // #4432: mounts whose owning test throws never reach runCleanups(); this
@@ -492,7 +494,7 @@ after(() => drainAbandonedMounts());
 // globals. React hooks are emulated with per-mount state: useState persists
 // across renders, useEffect follows React semantics (#2288) — run on mount,
 // re-run only when their deps change (prior cleanup first).
-async function mountClient(extra: Record<string, unknown>, slotName = "settings.section", renderProps?: unknown): Promise<Mounted> {
+async function mountClient(extra: Record<string, unknown>, slotName = "settings.section", renderProps?: unknown, locale: ClientLocale = { dictionary: "zh" }): Promise<Mounted> {
     const code = await clientCode();
     const registrations: Array<{ id: string; factory: (require: (spec: string) => unknown) => unknown }> = [];
     const sandbox: Record<string, unknown> = {};
@@ -579,7 +581,7 @@ async function mountClient(extra: Record<string, unknown>, slotName = "settings.
     // Array.prototype, which deepStrictEqual rejects.
     const inject = Array.from(face.inject);
     assert.equal(typeof face.apply, "function");
-    const dicts: Record<string, { zh: Record<string, string>; en: Record<string, string> }> = {};
+    const dicts: Record<string, ClientDictionaries> = {};
     const slotsOrder: string[] = [];
     const optionsBySlot = new Map<string, Record<string, unknown>>();
     const components = new Map<string, () => unknown>();
@@ -587,10 +589,11 @@ async function mountClient(extra: Record<string, unknown>, slotName = "settings.
     face.apply({
         effect: (fn: () => void) => fn(),
         locale: {
-            register: (ns: string, dict: { zh: Record<string, string>; en: Record<string, string> }) => {
+            register: (ns: string, dict: ClientDictionaries) => {
                 dicts[ns] = dict;
             },
-            bind: (ns: string) => (key: string) => dicts[ns]?.zh?.[key] ?? key,
+            getLocale: locale.active === undefined ? undefined : () => ({ active: locale.active }),
+            bind: (ns: string) => (key: string) => dicts[ns]?.[locale.dictionary]?.[key] ?? key,
         },
         slots: {
             inject: (name: string, p: () => void) => {
@@ -644,6 +647,109 @@ async function mountClient(extra: Record<string, unknown>, slotName = "settings.
     liveMounts.add(mounted);
     return mounted;
 }
+
+test("Русский интерфейс DSH: словари, панели, вкладка сеанса и уведомления о сбоях", async () => {
+    const origin = "http://127.0.0.1:8787";
+    const opened: string[] = [];
+    const extra = {
+        __BILI__: { origin },
+        open: (url: string) => opened.push(url),
+        fetch: async (url: string) => {
+            if (url.endsWith("/__bili/?embed=1")) return htmlOk();
+            if (url.includes("/__bili/plugin/status?")) return { ok: true, json: async () => ({ ok: true, sessionId: "a/b", conversationId: "chat" }) };
+            if (url.endsWith("/__bili/upstreams")) return { ok: true, json: async () => ({ upstreams: [
+                { host: "first.test", kind: "connect-refused", code: "ECONNREFUSED", count: 2, circuit: { state: "open", nextProbeInMs: 12000 } },
+                { host: "second.test", kind: "dns", count: 1 },
+            ] }) };
+            return { ok: true, json: async () => ({ origin }) };
+        },
+        setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+    };
+    for (const slot of ["settings.section", "plugins.bundle.config", "conversation.view", "shell.overlay"]) {
+        const locale: ClientLocale = { active: "ru", dictionary: "ru" };
+        const m = await mountClient(extra, slot, { sessionId: "chat" }, locale);
+        const { ru, en } = m.dicts.bili;
+        assert.deepEqual(Object.keys(ru).sort(), Object.keys(en).sort());
+        for (const [key, value] of Object.entries(ru)) {
+            assert.match(value, /[А-Яа-яЁё]/, key);
+            assert.deepEqual(value.match(/\{\w+\}/g), en[key].match(/\{\w+\}/g), key);
+        }
+        assert.equal((m.optionsBySlot.get("settings.section")!.label as () => string)(), "Настройки bili");
+        assert.equal((m.optionsBySlot.get("conversation.view")!.label as () => string)(), "Контекст");
+        // Внешний пакет dsh-russian-lang может заменить nav на то же значение, что и в en.
+        ru.nav = en.nav;
+        m.component();
+        await tick();
+        const tree = m.component();
+        if (slot === "shell.overlay") {
+            const text: string[] = [];
+            collectText(tree, text);
+            assert.match(text.join(" "), /Недоступные серверы: 2.*ECONNREFUSED.*12 с/);
+        } else {
+            const session = slot === "conversation.view";
+            const route = session ? "session/a%2Fb" : "overview";
+            assert.equal(findTag(tree, "iframe")?.props?.src, `${origin}/__bili/?embed=1&lang=ru#/${route}`);
+            assert.equal(findTag(tree, "iframe")?.props?.title, ru.title);
+            const buttons = collectButtons(tree);
+            assert.deepEqual(buttons.map(b => b.children[0]), [
+                ...(session ? ["Обновить"] : ["Обзор", "Сеансы", "Настройки", "Журнал", "Обновления", "Блог"]),
+                "Открыть веб-интерфейс",
+            ]);
+            (buttons.at(-1)!.props!.onClick as () => void)();
+            assert.equal(opened.pop(), `${origin}/__bili/?lang=ru`);
+            for (const id of ["en", "zh"] as const) {
+                locale.active = id;
+                locale.dictionary = id;
+                assert.equal(findTag(m.component(), "iframe")?.props?.src, `${origin}/__bili/?embed=1&lang=${id}#/${route}`);
+            }
+        }
+        m.runCleanups();
+    }
+});
+
+test("DSH: региональный код ru-RU и старые версии без getLocale", async () => {
+    const origin = "http://127.0.0.1:8787";
+    for (const [active, html, browser, expected] of [
+        ["ru-RU", "en", "en", "ru"],
+        [undefined, "ru-RU", "en", "ru"],
+        [undefined, "", "ru-RU", "ru"],
+        ["en", "ru-RU", "ru-RU", "en"],
+        ["rust", "ru-RU", "ru-RU", "en"],
+        [undefined, "en-US", "ru-RU", "en"],
+    ] as const) {
+        const m = await mountClient({
+            __BILI__: { origin },
+            document: { documentElement: { lang: html } }, navigator: { language: browser },
+            fetch: async (url: string) => url.endsWith("?embed=1") ? htmlOk() : { ok: true, json: async () => ({ origin }) },
+            setTimeout, clearTimeout,
+        }, "settings.section", undefined, { active, dictionary: "en" });
+        m.component();
+        await tick();
+        const frame = findTag(m.component(), "iframe");
+        assert.equal(frame?.props?.src, `${origin}/__bili/?embed=1&lang=${expected}#/overview`);
+        assert.equal(frame?.props?.title, m.dicts.bili[expected].title);
+        m.runCleanups();
+    }
+});
+
+test("DSH: у старого прокси русская панель сохраняет рабочую ссылку без параметров запроса", async () => {
+    const origin = "http://127.0.0.1:8787";
+    const opened: string[] = [];
+    const m = await mountClient({
+        __BILI__: { origin },
+        open: (url: string) => opened.push(url),
+        fetch: async (url: string) => url.endsWith("?embed=1") ? { ok: false } : { ok: true, json: async () => ({ origin }) },
+        setTimeout, clearTimeout,
+    }, "settings.section", undefined, { active: "ru", dictionary: "ru" });
+    m.component();
+    await tick();
+    const tree = m.component();
+    assert.equal(findTag(tree, "iframe"), undefined);
+    assert.equal(findTag(tree, "p")?.children[0], m.dicts.bili.ru.stale);
+    (findButton(tree)!.props!.onClick as () => void)();
+    assert.deepEqual(opened, [`${origin}/__bili/`]);
+    m.runCleanups();
+});
 
 test("#1590/#2125: client bundle registers the settings.section entry bili AND the plugins.bundle.config panel (wrapper id, require purity, both render branches)", async () => {
     const opened: string[] = [];

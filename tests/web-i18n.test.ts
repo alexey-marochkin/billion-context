@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { LOCALES, MESSAGES, translate } from "../src/web/i18n.ts";
 import { renderPage } from "../src/web/page.ts";
 import { WEB_CLIENT } from "../src/web/client.ts";
+import { buildSessionReportMd, buildSessionReportSvg } from "../src/web/report.ts";
 
 test("session column resizing redistributes across each side and keeps both outer edges fixed", () => {
     const start = WEB_CLIENT.indexOf("    function bindSessionColumns()");
@@ -86,17 +87,15 @@ const han = /\p{Script=Han}/u;
 const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
 
 test("#1024: catalog parity — every key in every locale with matching placeholders", () => {
-    const zhKeys = Object.keys(MESSAGES["zh-CN"]);
-    assert.ok(zhKeys.length > 100, `expected a full catalog, got ${zhKeys.length} keys`);
+    const keys = Object.keys(MESSAGES.en).sort();
+    assert.ok(keys.length > 100, `expected a full catalog, got ${keys.length} keys`);
     for (const locale of LOCALES) {
-        for (const key of zhKeys) {
-            assert.ok(key in MESSAGES[locale], `missing ${locale} value for "${key}"`);
-            assert.equal(typeof MESSAGES[locale][key], "string");
+        assert.deepEqual(Object.keys(MESSAGES[locale]).sort(), keys, `catalog keys differ for ${locale}`);
+        for (const key of keys) {
+            const value = MESSAGES[locale][key];
+            assert.equal(typeof value, "string");
+            assert.deepEqual(placeholders(value), placeholders(MESSAGES.en[key]), `${locale} placeholder mismatch for "${key}"`);
         }
-    }
-    for (const key of zhKeys) {
-        assert.deepEqual(placeholders(MESSAGES.en[key]), placeholders(MESSAGES["zh-CN"][key]), `placeholder mismatch for "${key}"`);
-        assert.deepEqual(placeholders(MESSAGES.ko[key]), placeholders(MESSAGES.en[key]), `ko placeholder mismatch for "${key}"`);
     }
 });
 
@@ -112,7 +111,16 @@ test("#1024: no Chinese residue in Korean translations", () => {
     }
 });
 
+test("В русском словаре нет непереведённых подписей", () => {
+    const invariant = new Set(["common.none", "ov.money_eq", "det.keepalive_short", "cfg.q_more_url", "cfg.q_mitm_ph", "card.opencode", "card.codex_key", "card.claude_key", "card.pi"]);
+    for (const [key, value] of Object.entries(MESSAGES.ru)) {
+        assert.doesNotMatch(value, /[\p{Script=Han}\p{Script=Hangul}]/u, key);
+        if (!invariant.has(key)) assert.match(value, /[А-Яа-яЁё]/, key);
+    }
+});
+
 test("#1024: translate() interpolates vars and falls back to the key", () => {
+    assert.equal(translate("ru", "toast.connect_ok", { status: 204 }), "Подключение установлено, HTTP 204");
     assert.equal(translate("en", "toast.connect_ok", { status: 204 }), "Connection successful, HTTP 204");
     assert.equal(translate("zh-CN", "toast.connect_ok", { status: 200 }), "连接成功，HTTP 200");
     assert.equal(translate("en", "does.not.exist"), "does.not.exist");
@@ -149,12 +157,11 @@ function collectRefs(): Set<string> {
     return refs;
 }
 
-test("#1024: every referenced key exists in both locales and no catalog key is dead", () => {
+test("#1024: every referenced key exists in every locale and no catalog key is dead", () => {
     const refs = collectRefs();
     assert.ok(refs.size > 100, `expected many i18n references, found ${refs.size}`);
     for (const key of refs) {
-        assert.ok(key in MESSAGES["zh-CN"], `referenced key missing from zh catalog: ${key}`);
-        assert.ok(key in MESSAGES.en, `referenced key missing from en catalog: ${key}`);
+        for (const locale of LOCALES) assert.ok(key in MESSAGES[locale], `referenced key missing from ${locale} catalog: ${key}`);
     }
     for (const key of Object.keys(MESSAGES["zh-CN"])) {
         assert.ok(refs.has(key), `catalog key never referenced anywhere: ${key}`);
@@ -312,7 +319,7 @@ const mkHarnessEl = (): HarnessEl => ({
     querySelectorAll: () => [], querySelector: () => null,
 });
 
-async function runClient(search: string | undefined, navLang: string, stored: string | null): Promise<{ lang: string; els: Map<string, HarnessEl>; location: Record<string, unknown>; storageSet: Array<[string, string]> }> {
+async function runClient(search: string | undefined, navLang: string, stored: string | null, storageBlocked = false) {
     const unhandled: unknown[] = [];
     const onRej = (r: unknown) => unhandled.push(r);
     process.on("unhandledRejection", onRej);
@@ -326,7 +333,15 @@ async function runClient(search: string | undefined, navLang: string, stored: st
             body: mkHarnessEl(),
             getElementById: (id: string) => idEl(id),
             createElement: () => mkHarnessEl(),
-            querySelectorAll: () => [] as unknown[],
+            querySelectorAll: (selector: string) => {
+                const key = new Map([
+                    ["[data-i18n]", "nav.sessions"], ["[data-i18n-ph]", "logs.filter_ph"], ["[data-i18n-title]", "ses.filter_state_tip"],
+                ]).get(selector);
+                if (!key) return [];
+                const el = idEl(key);
+                el.setAttribute(selector.slice(1, -1), key);
+                return [el];
+            },
             querySelector: () => null,
             addEventListener() { }, removeEventListener() { },
             execCommand() { return true; },
@@ -343,13 +358,13 @@ async function runClient(search: string | undefined, navLang: string, stored: st
                 ? { hash: "#/overview", pathname: "/__bili/", reload() { } }
                 : { hash: "#/overview", pathname: "/__bili/", search, reload() { } },
             navigator: { language: navLang },
-            localStorage: { getItem: (k: string) => (k === "bili-language" ? stored : null), setItem: (k: string, v: string) => storageSet.push([k, v]) },
+            localStorage: storageBlocked ? undefined : { getItem: (k: string) => (k === "bili-language" ? stored : null), setItem: (k: string, v: string) => storageSet.push([k, v]) },
         };
         vm.createContext(sandbox);
         vm.runInNewContext(WEB_CLIENT, sandbox, { timeout: 5000 });
         await new Promise((r) => setTimeout(r, 100));
         assert.equal(unhandled.length, 0, `client init raised unhandled rejection(s): ${unhandled.map((u) => String(u)).join("; ")}`);
-        return { lang: documentElement.lang, els: byId, location: sandbox.location as Record<string, unknown>, storageSet };
+        return { lang: documentElement.lang, els: byId, location: sandbox.location as Record<string, unknown>, storageSet, win: sandbox.window as Record<string, unknown> };
     } finally {
         process.removeListener("unhandledRejection", onRej);
     }
@@ -366,6 +381,40 @@ test("#2321: ?lang= pin outranks stored choice and browser default (real client)
     assert.equal((await runClient(undefined, "ko-KR", null)).lang, "ko", "no pin: ko navigator resolves ko");
 });
 
+test("Панель DSH: русский язык из URL важнее выбора в браузере, локализованы текст, подсказки и поля ввода", async () => {
+    for (const tag of ["ru", "ru-RU"]) {
+        const r = await runClient(`?embed=1&lang=${tag}&theme=dark`, "en-US", "ko");
+        assert.equal(r.lang, "ru");
+        assert.equal(r.els.get("nav.sessions")?.textContent, "Сеансы");
+        assert.equal(r.els.get("logs.filter_ph")?.attrs.placeholder, "ID сеанса или ключевое слово");
+        assert.equal(r.els.get("ses.filter_state_tip")?.attrs.title, "Фильтр по состоянию сеанса");
+        assert.deepEqual(r.storageSet, []);
+    }
+    assert.equal((await runClient(undefined, "ru-RU", null)).lang, "ru");
+    assert.equal((await runClient(undefined, "en-US", "ru")).lang, "ru");
+    assert.equal((await runClient("?lang=ruzzz", "ru-RU", "en")).lang, "en");
+    assert.equal((await runClient("?lang=en", "ru-RU", "ru")).lang, "en");
+});
+
+test("Без localStorage используется язык браузера, а ручной выбор сохраняется в URL", async () => {
+    assert.equal((await runClient(undefined, "ru-RU", null, true)).lang, "ru");
+    const r = await runClient("?theme=light&lang=ko", "en-US", null, true);
+    r.els.get("language-toggle")!.handlers.click!();
+    assert.equal(r.location.href, "/__bili/?theme=light&lang=ru#/overview");
+    assert.equal((await runClient("?theme=light&lang=ru", "en-US", null, true)).lang, "ru");
+});
+
+test("Русский язык применяется к динамическим подписям графиков, уведомлений и ролей", async () => {
+    const { win } = await runClient("?lang=ru", "en-US", null);
+    const chart = win.bili_hitSvg as (lines: unknown[], folds: unknown[], seams: unknown[]) => string;
+    const conflicts = win.bili_conflictLine as (counts: Record<string, number>) => string;
+    const handoff = win.bili_renderHandoffMd as (md: string) => string;
+    assert.match(chart([{ input: 100, cached: 73 }], [], []), /Ввод: 100 · из кэша: 73 · мимо кэша: 27 · доля попаданий: 73\.0%/);
+    assert.match(conflicts({ events: 3, sessions: 2 }), /Событий: 3 · сеансов: 2/);
+    const html = handoff("## Conversation\n### user\nhello\n### assistant\nworld");
+    assert.match(html, /Пользователь[\s\S]+hello[\s\S]+Ассистент[\s\S]+world/);
+});
+
 test("#2321: language toggle drops the ?lang= pin so the manual choice sticks", async () => {
     const r = await runClient("?embed=1&lang=en", "zh-CN", null);
     assert.equal(r.lang, "en");
@@ -377,13 +426,35 @@ test("#2321: language toggle drops the ?lang= pin so the manual choice sticks", 
     assert.equal(r.location.href, "/__bili/?embed=1#/overview", "navigation keeps other params but strips the lang pin");
 });
 
-test("language toggle cycles zh-CN → en → ko → zh-CN and labels the next language", async () => {
-    for (const [from, next, label] of [["zh-CN", "en", "English"], ["en", "ko", "한국어"], ["ko", "zh-CN", "中文"]] as const) {
-        const r = await runClient(`?embed=1&lang=${from}`, "zh-CN", null);
+test("language toggle cycles zh-CN → en → ko → ru → zh-CN and labels the next language", async () => {
+    for (const [from, next, label] of [["zh-CN", "en", "English"], ["en", "ko", "한국어"], ["ko", "ru", "Русский"], ["ru", "zh-CN", "中文"]] as const) {
+        const r = await runClient(`?embed=1&lang=${from}&theme=dark`, "zh-CN", null);
         assert.equal(r.lang, from);
         const tog = r.els.get("language-toggle")!;
         assert.equal(tog.textContent, label, `toggle on ${from} names ${next}`);
         tog.handlers.click!();
         assert.deepEqual(r.storageSet, [["bili-language", next]], `${from} toggles to ${next}`);
+        assert.equal(r.location.href, "/__bili/?embed=1&theme=dark#/overview");
     }
+});
+
+test("Оба формата отчёта поддерживают ru и ru-RU, сохраняют маскировку и не переводят данные", () => {
+    const data = {
+        id: "session-01", title: "PRIVATE", label: "SECRET", upstreamOrigin: "https://api.example.com/v1",
+        contextTokensSource: "estimate", contextTokens: 111, systemPromptTokens: 34,
+        blockDetails: [{ active: true }, { active: false }], retrieveCalls: 2, retrieveHits: 1, retrieveMisses: 1,
+        ledger: { stability: { paired: 2, equal: 1, diverged: 1, mid: 1 }, lines: [{ input: 99, cached: 45 }] },
+    };
+    for (const lang of ["ru", "ru-RU"]) {
+        const md = buildSessionReportMd(data, { lang });
+        assert.match(md, /^# billion-context — отчёт о сеансе/);
+        for (const report of [md, buildSessionReportSvg(data, { lang }).svg]) {
+            for (const text of ["Сведения о сеансе", "Системный промпт", "Всего: 2 · активных: 1", "Извлечение данных CCR", "Расхождений", "session-01", "api.example.com"]) {
+                assert.ok(report.includes(text), text);
+            }
+            assert.doesNotMatch(report, /PRIVATE|SECRET|session report|system prompt|identical|diverged|\p{Script=Han}/u);
+        }
+        assert.match(buildSessionReportMd(data, { lang, mask: false }), /Название: PRIVATE/);
+    }
+    assert.match(buildSessionReportMd(data, { lang: "unknown" }), /基本信息/);
 });
