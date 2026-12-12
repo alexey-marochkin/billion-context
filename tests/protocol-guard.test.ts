@@ -113,6 +113,15 @@ test("inspectProtocolHeaders returns a sorted, de-duplicated-by-name list", () =
     assert.deepEqual(rejected, ["b3", "tracestate", "x-opencode-client", "x-opencode-project"]);
 });
 
+test("DSH: заголовки pi-ai и Node не открывают старые каналы передачи истории", () => {
+    assert.deepEqual(inspectProtocolHeaders({ "x-bili-plugin": "1", "sec-fetch-mode": "cors" }), []);
+    const headers = { originator: "pi", "openai-beta": "responses=experimental", "chatgpt-account-id": "test", "x-client-request-id": "test", "content-encoding": "zstd",
+        "x-stainless-arch": "x64", "x-stainless-lang": "js", "x-stainless-os": "Windows", "x-stainless-package-version": "7.19.0",
+        "x-stainless-retry-count": "0", "x-stainless-runtime": "node", "x-stainless-runtime-version": "24" };
+    assert.deepEqual(inspectProtocolHeaders({ "x-bili-plugin": "dsh", ...headers, "x-bili-msg-ids": "test", b3: "x" }), ["b3", "x-bili-msg-ids"]);
+    assert.deepEqual(inspectProtocolHeaders({ "x-bili-plugin": "other", ...headers }), Object.keys(headers).sort());
+});
+
 test("protocolGuardApplies: fires only for plugin-lane traffic with egress on", () => {
     const prev = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     try {

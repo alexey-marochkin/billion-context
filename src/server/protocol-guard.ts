@@ -31,6 +31,7 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "accept",
     "accept-encoding",
     "accept-language",
+    "sec-fetch-mode", // Node fetch добавляет автоматически, включая запросы Responses.
     "authorization",
     "cookie",
     "host",
@@ -78,6 +79,13 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "x-bili-ws-lane",
 ]);
 
+// Node и pi-ai передают эти заголовки при переходе Codex между WebSocket и SSE.
+const DSH_TRANSPORT_HEADERS = new Set([
+    "content-encoding", "originator", "openai-beta", "chatgpt-account-id", "x-client-request-id",
+    "x-stainless-arch", "x-stainless-lang", "x-stainless-os", "x-stainless-package-version",
+    "x-stainless-retry-count", "x-stainless-runtime", "x-stainless-runtime-version",
+]);
+
 /**
  * Returns the request header names that are NOT on the allowlist, lowercased
  * and sorted. An empty array means the request header surface is on-protocol.
@@ -87,8 +95,10 @@ export function inspectProtocolHeaders(
     headers: Record<string, string | string[] | undefined>,
 ): string[] {
     const rejected: string[] = [];
+    const dsh = pluginAgentHeader(headers) === "dsh";
     for (const name of Object.keys(headers)) {
         const lower = name.toLowerCase();
+        if (dsh && DSH_TRANSPORT_HEADERS.has(lower)) continue;
         if (!PROTOCOL_HEADER_ALLOWLIST.has(lower)) {
             rejected.push(lower);
         }

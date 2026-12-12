@@ -16,7 +16,7 @@ import { fetchWithTimeout } from "../fetch-util.js";
 import { log as loggerLog, getLogPath, logRetentionStatus } from "../logger.js";
 import { logGenerations } from "../log-retention.js";
 import { getBlindTunnelStats } from "../mitm.js";
-import { handlePluginAttribution, handlePluginCompact, handlePluginFork, handlePluginManifest, handlePluginRegister, handlePluginRuntimeInfo, handlePluginSessionName, handlePluginSnapshot, handlePluginStatus, handlePluginTool } from "../plugin.js";
+import { handleDshFold, handlePluginAttribution, handlePluginCompact, handlePluginFork, handlePluginManifest, handlePluginRegister, handlePluginRuntimeInfo, handlePluginSessionName, handlePluginSnapshot, handlePluginStatus, handlePluginTool } from "../plugin.js";
 import { parseAgentProviderReport, recordAgentProviders, agentProviderRecipes, sanitizeAgentProviderField } from "../agent-providers.js";
 import { configDir, defaultLogFile } from "../paths.js";
 import { getUpdateVisibility, updateBannerPayload } from "../update-notes.js";
@@ -948,7 +948,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         res.end(JSON.stringify({ ok: deleted, deleted }));
         return;
     }
-    if (req.method === "POST" && req.url === "/__bili/plugin/tool") {
+    if (req.method === "POST" && (req.url === "/__bili/plugin/tool" || req.url === "/__bili/plugin/dsh-fold")) {
         try {
             const body = await readBody(req);
             const webOrigin = `http://${opts.host === "0.0.0.0" ? "localhost" : opts.host}:${req.socket?.localPort ?? opts.port}`;
@@ -964,6 +964,13 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             res.on("close", () => {
                 if (!res.writableEnded) caller.abort();
             });
+            if (req.url === "/__bili/plugin/dsh-fold") {
+                if (req.headers.origin !== undefined || req.headers["x-bili-dsh-fold"] !== "1") {
+                    res.writeHead(403).end();
+                    return;
+                }
+                return await handleDshFold(body.toString("utf8"), res, { core, config, log, signal: caller.signal });
+            }
             return await handlePluginTool(body.toString("utf8"), res, { core, config, log, webOrigin, inlineLane: opts.inlineLane === true, signal: caller.signal });
         } catch (err) {
             res.writeHead(err instanceof BodyTooLargeError ? 413 : 400, { "content-type": "application/json" });

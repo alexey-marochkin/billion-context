@@ -1591,6 +1591,7 @@ async function requestSummaryBody(deps: PreflightDeps, body: string, stream: boo
                 method: "POST",
                 headers: outHeaders,
                 body,
+                summaryRequest: deps.protocol === "responses" && !deps.resign,
                 dispatcher: proxyDispatcher(deps.proxyUrl),
             }, undefined, deps.signal);
             clearTimer = result.clearTimer;
@@ -1730,7 +1731,7 @@ function relaxedConfig(config: Config): Config {
 // break before the soft zone is relaxed. Inflate the window so usage stays
 // below truncate.threshold; compressible ranges derive from the protected zone,
 // not usage, so this is safe.
-function noEmergencyTruncate(config: Config): Config {
+export function noEmergencyTruncate(config: Config): Config {
     return { ...config, modelContextLimit: config.modelContextLimit * 100 };
 }
 

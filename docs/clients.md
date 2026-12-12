@@ -133,12 +133,9 @@ Two lanes, same plugin (#941):
      bili owns the lane, and the preset gate rows in the bundle patch make
      each Web preset wait for that overlay's service before it can register.
      Native
-    auto-compaction is OFF in these profiles too (and `/compact` is
-    unavailable there — that is EXPECTED, not a bug (#4002): bili owns
-    compression on the lane, so the preset's compact command and its
-    auto-compaction are both stood down deliberately; there is no
-    re-enable switch by design (#3651/#3666), see configuration.md);
-    ACP compression is unaffected. Since #4147 the overlay matches
+    auto-compaction and the stock `/compact` command are OFF in these
+    profiles too (#4002, #3651/#3666). This fork registers its own
+    `/compact` command, backed by the same ACP blocks as other folds. Since #4147 the overlay matches
     STRUCTURALLY — any entry whose resolved `config.plugins` nests
     `compaction-basic`/`command-compact` rows gets them disabled, custom
     and profile-local presets exactly like the factory ones (the four
@@ -201,11 +198,19 @@ Under a `bili dsh` launch the plugin ATTACHES to the launcher's proxy (no
 second spawn). Raw upstream URLs rewrite to `<proxy>/bili/<url>` like
 spawn mode (a loopback proxy target is never proxied, so the MITM envs are
 simply bypassed); already-routed `/bili/`-prefixed requests pass through
-untouched except for header stamping. Known limitation: manual
-`/compact` has no dsh-side event hook, so its boundary is left to the
-kernel's natural ingest diff (auto-compaction is now off everywhere — host
-plane via the bundle patch, web-profile presets via the #3354 load-time
-overlay; see the web-profile note above).
+untouched except for header stamping.
+
+**This fork: DSH model switches.** Before the first request with a smaller
+window (including turning off 1M on the same model), bili checks the last
+session snapshot. When necessary it asks the previous DSH model for summaries
+without tools and saves each validated block before requesting another.
+Failure stops that request before DSH records the new header. A retry uses
+saved blocks. For Responses summaries only, a WebSocket disconnect before the
+first event can be retried over HTTP/SSE; partial replies are never replayed.
+Use `/compact` (half the previous window) or `/compact 200k` (target size,
+not amount to remove) when idle. `/compact model provider/model` explicitly
+sends excerpts to that DSH route for this live session; `/compact model auto`
+restores the previous route. The stock command stays disabled.
 
 **Host-side context meters diverge from the model's view by design (#2837):**
 in plugin mode the host's durable session log

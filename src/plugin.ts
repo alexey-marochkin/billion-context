@@ -1,4 +1,4 @@
-import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, countMessageTokens, parseStoredPlaceholder, prune } from "acp-kernel";
+import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type RetrievalExport, type ToolPrompts, applyAcpToolOverrides, applyRetrieve, collectBlockContent, countMessageTokens, defaultCountTokens, parseStoredPlaceholder, prune, viableRanges } from "acp-kernel";
 import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
@@ -8,12 +8,16 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { stampEgressSeqs } from "./server/egress-lane-io.js";
+import { egressBlockLedgerFor, stampEgressSeqs } from "./server/egress-lane-io.js";
+import { computeFoldBlockPlan } from "./storage/egress-record.js";
+import { estimateCoreMessages, noEmergencyTruncate, splitSummaryContent } from "./preflight.js";
+import { imagePlaceholdersForSummary } from "./image-note.js";
+import { applyRanges } from "./stream.js";
 import { cloneStoreForRefs } from "./store.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
-import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
+import { ABSORB_TOOL_NAME, BILI_ACP_TOOLS_ANTHROPIC, BILI_ACP_TOOLS_ANTHROPIC_NO_RANGE, BILI_ACP_TOOLS_OPENAI, BILI_ACP_TOOLS_OPENAI_NO_RANGE, BILI_ACP_TOOLS_RESPONSES_NO_RANGE, PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL, READ_ORIGINAL_IMAGE_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_OPENAI, READ_ORIGINAL_IMAGE_TOOL_RESPONSES, RETRIEVE_TOOL_NAME, RULE_TOOL, RULE_TOOL_NAME, RULE_TOOL_OPENAI, RULE_TOOL_RESPONSES, SEARCH_CONTEXT_TOOL_NAME, absorbToolsFor, blockOpsTools, parseCompressInput, retrieveToolsFor, withAcpNotes, withAcpNotesOpenAI } from "./compress-tool.js";
 import { blockOpsEnabled, effectiveBlockOpsConfig } from "./acp-block-ops.js";
 import { externalSummaryEnabled, externalSummaryMaxToolDurationMs, withExternalSummaryTools } from "./external-summary-surface.js";
 import { salvageCompressArgs } from "./plugin-compress-salvage.js";
@@ -1805,6 +1809,111 @@ function personaLineageWitness(witnessIds: Set<string>, resolvedId: string): Ses
 function forkReply(res: ServerResponse, status: number, body: unknown): void {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
+}
+
+// План и фиксация разделены: вызов прежней модели DSH идёт без блокировки сеанса.
+// До записи повторно проверяем идентичность источника, состав блока и ревизию.
+export async function handleDshFold(payload: string, res: ServerResponse, deps: PluginToolDeps): Promise<void> {
+    const { conversationId, target, budget, revision, summary } = JSON.parse(payload) as Record<string, unknown>;
+    const fail = (status: number, code: string) => forkReply(res, status, { ok: false, code });
+    if (typeof conversationId !== "string" || !conversationId.trim() || conversationId.length > 512 ||
+        typeof target !== "number" || !Number.isSafeInteger(target) || target <= 0 ||
+        typeof budget !== "number" || !Number.isSafeInteger(budget) || budget > 96000 ||
+        (budget < 512 && (budget !== 0 || summary !== undefined)) ||
+        (summary !== undefined || revision !== undefined) && (typeof summary !== "string" || !summary.trim() || typeof revision !== "string")) {
+        return fail(400, "INVALID_REQUEST");
+    }
+    const session = await resolveForkConversation(conversationId);
+    if (!session || session.id !== conversationId || session.metadata.pluginAgent !== "dsh") return fail(404, "DSH_SESSION_NOT_FOUND");
+    acquireInFlight(session);
+    try {
+        await waitForReconstructionReplicas(session);
+        await withSessionLock(session, async () => {
+            deps.signal?.throwIfAborted();
+            const source = forkSourceOf(session, session.transient?.pluginMessages?.original);
+            if (!source?.length) return fail(409, "SNAPSHOT_UNAVAILABLE");
+            const store = getStore();
+            const db = store.egressOpLogStore();
+            const id = session.id;
+            const messages = stampEgressSeqs(db, id, source);
+            const config = effectiveConfig(session, deps.config);
+            const state = session.state;
+            // Без usage в наблюдении может храниться верхняя граница в символах.
+            // Вычитать из неё экономию в токенах нельзя: после сжатия остаётся фиктивный долг.
+            const observation = currentContextObservation(session);
+            const overhead = typeof session.metadata.systemPromptTokens === "number" ? session.metadata.systemPromptTokens : 0;
+            const view = prune(messages, state);
+            const viewTokens = estimateCoreMessages(view);
+            const tokens = Math.max(viewTokens + overhead, observation?.source === "usage" ? observation.tokens : 0);
+            const reply = (fields: Record<string, unknown>) => forkReply(res, 200, { ok: true, conversationId, tokens, ...fields });
+            if (budget === 0) return reply({ done: tokens <= target });
+            if (tokens <= target) return summary === undefined ? reply({ done: true }) : fail(409, "STALE_PLAN");
+            // Первое сообщение пользователя ядро сохраняет даже внутри сжатого блока.
+            const opening = view.find(m => m.role === "user");
+            if (overhead + (opening ? countMessageTokens(opening) : 0) >= target) {
+                return summary === undefined ? reply({ exhausted: true }) : fail(409, "STALE_PLAN");
+            }
+            const turn = deps.core.processTurn({ messages, state, config: noEmergencyTruncate(ccrLoopConfig(session, config)),
+                tokenCount: statusInputBaseline(session), renderTags: "text-only", contentStore: contentStoreOf(session) });
+            const ranges = excludeDeadRefRanges(viableRanges(turn.nudge?.compressibleRanges ?? []), state.deadRefs);
+            const known = new Set(state.blocks.map(b => b.blockId));
+            const minChars = Math.max(1, config.compress.minSummaryLength);
+            const probe = "x".repeat(Math.max(64, minChars));
+            for (const { startRef, endRef } of ranges.sort((a, b) => b.tokens - a.tokens)) {
+                const preview = deps.core.applyCompression({ messages, state, config, ranges: [{ startRef, endRef, summary: probe }] });
+                const block = preview.state.blocks.find(b => b.active && !known.has(b.blockId));
+                if (!block || estimateCoreMessages(prune(messages, preview.state)) >= viewTokens) continue;
+                const visible = new Set(block.directMessageIds);
+                const annotated = messages.filter(m => visible.has(m.id)).map(m => {
+                    const ref = state.messageRefs.byRaw[m.id];
+                    const notes = imagePlaceholdersForSummary(m, ref);
+                    return { ...m, text: [`[${ref ?? m.id}]`, m.text, ...notes].filter(Boolean).join(" ") };
+                });
+                const content = collectBlockContent(state, block, annotated, { full: false }).text;
+                if (!content.trim() || annotated.length !== visible.size) continue;
+                const maxChars = Math.min(config.compress.maxSummaryLength, Math.floor(content.length * 0.6));
+                if (maxChars < minChars) continue;
+                const stamp = forkHash([id, session.revisionEpoch ?? 0, target, budget, startRef, endRef, block.effectiveMessageIds, block.directBlockIds, content]);
+                if (summary === undefined) {
+                    const chunks = defaultCountTokens(content) <= budget ? [content] : splitSummaryContent(content, budget, defaultCountTokens);
+                    return reply({ revision: stamp, chunks, minChars, maxChars });
+                }
+                if (revision !== stamp) return fail(409, "STALE_PLAN");
+                if (typeof summary !== "string" || summary.trim().length < minChars || summary.length > maxChars) return fail(422, "SUMMARY_LENGTH");
+                deps.signal?.throwIfAborted();
+                // Проверяем реальную экономию до фиксации: закреплённые сообщения
+                // могут попасть в покрытие, но остаются в запросе и после сжатия.
+                const actual = deps.core.applyCompression({ messages, state, config, ranges: [{ startRef, endRef, summary, topic: "DSH /compact" }] });
+                if (estimateCoreMessages(prune(messages, actual.state)) >= viewTokens) return fail(422, "FOLD_NO_PROGRESS");
+                const fold = parseCompressInput({ content: [{ startId: startRef, endId: endRef, summary, topic: "DSH /compact" }] });
+                const applied = applyRanges(fold, { core: deps.core, session, messages, config, lastNudge: turn.nudge,
+                    log: msg => deps.log("info", `[dsh-fold] ${msg}`) }, { loopTracking: false });
+                if (applied.outcome !== "applied" || !applied.blocksCreated) return fail(422, "FOLD_REFUSED");
+                const remaining = estimateCoreMessages(prune(messages, session.state)) + overhead;
+                if (session.stats.lastInputTokens > 0) session.stats.lastInputTokens += defaultCountTokens(summary);
+                recordContextObservation(session, remaining, "estimate");
+                markDirty(session);
+                // До следующего основного запроса в журнале нет нового хода. Пишем
+                // только блоки с проверкой позиции журнала, не дописывая реплики.
+                const ledger = egressBlockLedgerFor(session);
+                if (ledger && db && db.egressStateMaxSeq(id) > 0) {
+                    const seq = db.egressStateMaxSeq(id);
+                    const view = db.egressStateView(id);
+                    const plan = computeFoldBlockPlan(db, id, ledger, view, view);
+                    if (plan === undefined) return fail(500, "SAVE_FAILED");
+                    if (plan) db.egressAppendFold(id, [], seq, Date.now(), plan);
+                } else if (session.metadata.egressAuthority === true) return fail(500, "SAVE_FAILED");
+                if (store.enabled) await store.writeNow(session);
+                return reply({ applied: true, tokens: remaining });
+            }
+            return summary === undefined ? reply({ exhausted: true }) : fail(409, "STALE_PLAN");
+        });
+    } catch (error) {
+        if (!deps.signal?.aborted) deps.log("warn", `[dsh-fold] ${error instanceof Error ? error.name : "failure"}`);
+        if (!res.headersSent) fail(500, "DSH_FOLD_FAILED");
+    } finally {
+        releaseInFlight(session);
+    }
 }
 
 export async function handlePluginSnapshot(conversationId: string, res: ServerResponse): Promise<void> {
