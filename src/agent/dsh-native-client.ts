@@ -54,6 +54,7 @@
 
 import { createElement, useEffect, useLayoutEffect, useRef, useState } from "react";
 
+type Language = "zh" | "en" | "ru";
 type Dict = Record<string, string>;
 
 type SlotOptions =
@@ -63,8 +64,9 @@ type SlotOptions =
 type ClientContext = {
     effect: (fn: () => void | (() => void), label?: string) => void;
     locale: {
-        register: (ns: string, dict: { zh: Dict; en: Dict }) => void;
+        register: (ns: string, dict: Record<Language, Dict>) => void | (() => void);
         bind: (ns: string) => (key: string) => string;
+        getLocale?: () => { active: string };
     };
     slots: {
         inject: (slot: string, provide: () => void) => void;
@@ -251,7 +253,7 @@ function renderRemoteBlock(t: (key: string) => string, origin: string, errorRead
 /** Shared open-in-browser action — one builder for the settings-panel footer,
  *  the embedded tab row and the Context tab so the placements cannot drift
  *  (label, tooltip, target). Returns null while the origin is unknown. */
-function openWebButton(origin: string | undefined, t: (key: string) => string, style?: Record<string, string>): ReturnType<typeof createElement> {
+function openWebButton(origin: string | undefined, t: (key: string) => string, lang?: Language, style?: Record<string, string>): ReturnType<typeof createElement> {
     return origin === undefined
         ? null
         : createElement(
@@ -259,7 +261,7 @@ function openWebButton(origin: string | undefined, t: (key: string) => string, s
             {
                 type: "button",
                 title: origin,
-                onClick: () => openExternal(`${origin}/__bili/`),
+                onClick: () => openExternal(`${origin}/__bili/${lang === "ru" ? "?lang=ru" : ""}`),
                 style: { ...ACTION_BTN_STYLE, ...style },
             },
             t("open"),
@@ -563,6 +565,35 @@ const en: Dict = {
     "copied": "Copied",
 };
 
+const ru: Dict = {
+    "nav": "Настройки bili",
+    "title": "billion-context — прокси для сжатия контекста",
+    "open": "Открыть веб-интерфейс",
+    "hint": "Состояние сжатия, сеансы и использование контекстного окна.",
+    "degraded": "DSH не подключён к прокси bili. Возможно, прокси ещё не готов или DSH запущен без него. Выполните /acp или запустите DSH командой bili dsh.",
+    "connecting": "Подключение к прокси bili…",
+    "stale": "Встроенная панель не открывается: версия прокси bili старее версии в профиле. Если DSH уже обновлён, начните новый сеанс или завершите старый процесс прокси вручную. Иначе полностью закройте DSH и запустите его снова. Пока можно открыть веб-интерфейс кнопкой ниже.",
+    "remote_blocked": "Вы подключились к DSH удалённо. Панель bili доступна на сервере по адресу 127.0.0.1, но в вашем браузере этот адрес указывает на ваш компьютер. Чтобы открыть панель удалённо, добавьте поле ниже в корневой объект файла ~/.config/billion-context/billion-context.json на сервере и сохраните файл. Изменения вступят в силу через несколько секунд без перезапуска DSH. Можно также обновить страницу. Если у вас есть прямой доступ к панели, включите удалённый доступ в настройках по кнопке ниже.",
+    "remote_open_config": "Открыть настройки",
+    "tab_overview": "Обзор",
+    "tab_sessions": "Сеансы",
+    "tab_config": "Настройки",
+    "tab_logs": "Журнал",
+    "tab_updates": "Обновления",
+    "tab_blog": "Блог",
+    "tab_ctx": "Контекст",
+    "ctx_waiting": "Ожидание первого запроса к модели…",
+    "ctx_nodata": "Данных о контексте пока нет. Они появятся после первого запроса к модели.",
+    "ctx_refresh": "Обновить",
+    "upstreams_label": "Состояние подключения bili к серверам провайдеров",
+    "upstreams_down_one": "Сервер провайдера недоступен",
+    "upstreams_down_many": "Недоступные серверы: {n}",
+    "upstream_retry_hint": "повторить можно примерно через {s} с",
+    "probe_error": "Не удалось подключиться к прокси bili. Последнюю ошибку проверки можно скопировать для отчёта:",
+    "copy": "Копировать",
+    "copied": "Скопировано",
+};
+
 function readOrigin(): string | undefined {
     const g = globalThis as { __BILI__?: { origin?: unknown; relay?: unknown } };
     const snap = g.__BILI__;
@@ -748,13 +779,30 @@ function probeOrigin(onOrigin: (origin: string) => void, onTheme?: (theme: "ligh
 }
 
 export function apply(ctx: ClientContext): void {
-    const zhDict = zh;
-    const enDict = en;
     ctx.effect(
-        () => ctx.locale.register(NS, { zh: zhDict, en: enDict }),
+        () => ctx.locale.register(NS, { zh, en, ru }),
         "bili: dictionaries",
     );
-    const t = ctx.locale.bind(NS);
+    const translate = ctx.locale.bind(NS);
+    // dsh-russian-lang может задавать одинаковую подпись nav для ru и en.
+    // В старых клиентах без getLocale учитываем lang страницы и язык браузера.
+    const language = (): Language => {
+        const g = globalThis as { document?: { documentElement?: { lang?: string } }; navigator?: { language?: string } };
+        const tag = ctx.locale.getLocale?.()?.active || g.document?.documentElement?.lang;
+        if (tag) {
+            const code = tag.toLowerCase().split(/[-_]/, 1)[0];
+            return code === "ru" || code === "zh" ? code : "en";
+        }
+        const label = translate("tab_ctx");
+        if (label === zh.tab_ctx) return "zh";
+        return label === ru.tab_ctx || /^ru(?:[-_]|$)/i.test(g.navigator?.language ?? "") ? "ru" : "en";
+    };
+    // Для региональных кодов и старых хостов заменяем только штатный резервный текст.
+    const t = (key: string): string => {
+        const text = translate(key);
+        if ((text === key || text === en[key] || text === zh[key]) && language() === "ru") return ru[key] ?? text;
+        return text;
+    };
     // #3862: per-session Context tab (conversation.view slot). Embeds the web
     // UI's OWN session page (?embed=1 + #/session/<id>) — the same framed face
     // the settings panel drives, so the compression tree and ledger readouts
@@ -854,7 +902,7 @@ export function apply(ctx: ClientContext): void {
         // ANY resolved verdict outranks the mismatch (a verdict means THIS
         // browser actually reached the origin).
         const remoteBlocked = remoteMismatch(origin) && liveEmbed === undefined;
-        const lang = t("nav") === zhDict.nav ? "zh" : "en";
+        const lang = language();
         // Ownership gate: a fallback-resolved row describes whatever ran LAST
         // globally — possibly a sibling conversation or a delegate sub-agent.
         // With a known host identity such a row is not ours ⇒ fall through to
@@ -942,7 +990,7 @@ export function apply(ctx: ClientContext): void {
                         },
                         t("ctx_refresh"),
                     ),
-                    openWebButton(origin, t, { fontSize: "13", lineHeight: "20px", padding: "4px 14px" }),
+                    openWebButton(origin, t, liveEmbed === "ok" ? lang : undefined, { fontSize: "13", lineHeight: "20px", padding: "4px 14px" }),
                 )
                 : null,
             createElement(
@@ -1002,7 +1050,7 @@ export function apply(ctx: ClientContext): void {
         // reaches the loopback) — never shadow a working frame or the stale
         // notice of a reachable-but-frozen proxy.
         const remoteBlocked = remoteMismatch(origin) && liveEmbed === undefined;
-        const lang = t("nav") === zhDict.nav ? "zh" : "en";
+        const lang = language();
         // #3693: kick off a clipboard write of the readout line; the label
         // flips to "copied" briefly on success.
         const startCopy = (target: string): void => {
@@ -1062,7 +1110,7 @@ export function apply(ctx: ClientContext): void {
                     // The open-in-browser action rides the TAB row — right
                     // after the logs tab, pushed to the row's far end —
                     // instead of sitting in the footer below the iframe.
-                    openWebButton(origin, t, { marginLeft: "auto", fontSize: "13", lineHeight: "20px", padding: "4px 14px" }),
+                    openWebButton(origin, t, lang, { marginLeft: "auto", fontSize: "13", lineHeight: "20px", padding: "4px 14px" }),
                 ),
                 createElement("iframe", {
                     src: `${origin}/__bili/?embed=1&lang=${lang}${theme ? `&theme=${theme}` : ""}#/${page}`,
