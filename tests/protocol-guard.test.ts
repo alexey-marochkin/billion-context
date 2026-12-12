@@ -26,6 +26,12 @@ import {
 const EG_ON = "1";
 const EG_OFF = "0";
 
+test("DSH: заголовки Anthropic Messages не расширяют разрешения других клиентов", () => {
+    const sdk = { "anthropic-dangerous-direct-browser-access": "true", "anthropic-version": "2023-06-01", "x-api-key": "test", "x-stainless-timeout": "60" };
+    assert.deepEqual(inspectProtocolHeaders({ ...sdk, "x-bili-plugin": "dsh", traceparent: "test" }), ["traceparent"]);
+    assert.deepEqual(inspectProtocolHeaders({ ...sdk, "x-bili-plugin": "opencode" }), Object.keys(sdk).sort());
+});
+
 /** The exact header set of the owner's real opencode title-sidecar request.
  *  b3 / traceparent / x-opencode-client / x-opencode-project are injected
  *  junk; the rest is the legitimate envelope-protocol surface. */

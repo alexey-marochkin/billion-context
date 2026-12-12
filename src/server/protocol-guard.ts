@@ -82,6 +82,8 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
 // Node и pi-ai передают эти заголовки при переходе Codex между WebSocket и SSE.
 const DSH_TRANSPORT_HEADERS = new Set([
     "content-encoding", "originator", "openai-beta", "chatgpt-account-id", "x-client-request-id",
+    // Заголовки Anthropic Messages, которые отправляет pi-ai в DSH.
+    "anthropic-dangerous-direct-browser-access", "anthropic-version", "x-api-key", "x-stainless-timeout",
     "x-stainless-arch", "x-stainless-lang", "x-stainless-os", "x-stainless-package-version",
     "x-stainless-retry-count", "x-stainless-runtime", "x-stainless-runtime-version",
 ]);
