@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Bili compaction policy",
+    "description": "Disables built-in compaction in active presets while bili is running. Do not disable this component separately."
+  }
+}
