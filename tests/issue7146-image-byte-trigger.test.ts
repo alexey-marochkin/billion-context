@@ -179,8 +179,7 @@ for (const plugin of [false, true]) {
                     messages: [{ role: "user", content: [{ type: "text", text: "Describe this picture." },
                         { type: "image", source: { type: "base64", media_type: "image/png", data: pngBase64 } }] }] }),
             });
-            assert.equal(response.status, 200);
-            await response.text();
+            assert.equal(response.status, 200, await response.text());
             const body = fake.requests[0]?.body as { messages?: Array<{ content?: Array<{ type?: string; source?: { data?: string } }> }> } | undefined;
             const forwarded = body?.messages?.flatMap(m => Array.isArray(m.content) ? m.content : []).find(c => c.type === "image");
             assert.equal(forwarded?.source?.data, pngExpectedBase64);

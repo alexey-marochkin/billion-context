@@ -2204,7 +2204,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // review: a b-ref range is a span, not a set of blocks). The summary input must
         // therefore cover the whole span or those messages are silently dropped. Enumerate
         // the span as ordered atoms: each active block contributes its summary once, each
-        // uncovered message its own text.
+        // uncovered message its own text, except BLOCKED messages that stay live.
         const msgIndex = new Map<string, number>();
         for (let i = 0; i < messages.length; i++) msgIndex.set(messages[i]!.id, i);
         const spanExtent = (ids: readonly string[]): [number, number] => {
@@ -2225,7 +2225,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     if (blk) parts.push(`[summarized ${blk.topic ? `${blk.blockId}: ${blk.topic}` : blk.blockId}]\n${blk.summary}`);
                     while (i <= hi) { const mm = messages[i]; if (mm && cover.get(mm.id) === cid) i++; else break; }
                 } else {
-                    if (m) parts.push(`[${m.role}] ${m.text ?? ""}`);
+                    if (m && deps.session.state.messageRefs?.byRaw[m.id] !== BLOCKED_REF) parts.push(`[${m.role}] ${m.text ?? ""}`);
                     i++;
                 }
             }

@@ -180,28 +180,37 @@ async function runClient(origin: string, upstreamUrl: string, sid: string, turns
 
 test("#5418 A/B byte-equality + residency band (hermetic dual-proxy)", async () => {
     const savedEnv = process.env[ENV];
+    const egress = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    // Обе фазы сравнивают старый протокол pf, несовместимый с x-bili-env.
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const roots: string[] = [];
+    // Даже при отказе прокси закрываем оба сервера до следующего теста.
+    async function phase(tag: string) {
+        const h = makeHarness(tag);
+        roots.push(h.root);
+        const servers = [h.upstream];
+        try {
+            const { proxy, origin, upstreamUrl } = await bringUp(h);
+            servers.unshift(proxy);
+            const stamps = await runClient(origin, upstreamUrl, `pfab-${tag}`, scriptTurns());
+            const memory = await (await fetch(`${origin}/__bili/memory`)).json() as { breakdown: { lastMessages: number } };
+            return { stamps, memory, captured: h.captured };
+        } finally {
+            h.store.cancelAll();
+            await closeServers(servers, `pfab ${tag}`);
+        }
+    }
     try {
         // ---------- PHASE A: feature OFF (legacy full-resend) ----------
         // GA flip (#5469-followup): "unset" now means ON, so phase A must
         // force-off explicitly; the A/B contrast is unchanged (explicit off
         // vs explicit on).
         process.env[ENV] = "0";
-        const ha0 = makeHarness("phase-a"); roots.push(ha0.root);
-        const ha = await bringUp(ha0);
-        const ra = await runClient(ha.origin, ha.upstreamUrl, "pfab-phase-a", scriptTurns());
-        const memA = (await (await fetch(`${ha.origin}/__bili/memory`)).json()) as { breakdown: { lastMessages: number } };
-        ha0.store.cancelAll();
-        await closeServers([ha.proxy, ha0.upstream], "pfab phase-a");
-
-        // ---------- PHASE B: feature ON (fastpath stamped hits) ----------
+        const ha0 = await phase("phase-a");
+        const { stamps: ra, memory: memA } = ha0;
         process.env[ENV] = "1";
-        const hb0 = makeHarness("phase-b"); roots.push(hb0.root);
-        const hb = await bringUp({ ...hb0, debug: true } as typeof hb0);
-        const rb = await runClient(hb.origin, hb.upstreamUrl, "pfab-phase-b", scriptTurns());
-        const memB = (await (await fetch(`${hb.origin}/__bili/memory`)).json()) as { breakdown: { lastMessages: number } };
-        hb0.store.cancelAll();
-        await closeServers([hb.proxy, hb0.upstream], "pfab phase-b");
+        const hb0 = await phase("phase-b");
+        const { stamps: rb, memory: memB } = hb0;
 
         // ---------- invariants ----------
         assert.equal(ha0.captured.length, 8, "legacy served all 8 turns");
@@ -247,6 +256,8 @@ test("#5418 A/B byte-equality + residency band (hermetic dual-proxy)", async () 
         assert.ok(memB.breakdown.lastMessages < 0.8 * memA.breakdown.lastMessages,
             `residency band violated: fastpath ${memB.breakdown.lastMessages} >= 0.8 x legacy ${memA.breakdown.lastMessages}`);
     } finally {
+        if (egress === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = egress;
         if (savedEnv === undefined) delete process.env[ENV];
         else process.env[ENV] = savedEnv;
         for (const root of roots) rmSync(root, { recursive: true, force: true });

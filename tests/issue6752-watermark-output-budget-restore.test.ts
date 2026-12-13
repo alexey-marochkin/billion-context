@@ -229,51 +229,45 @@ async function runClient(
                 body: JSON.stringify(turns[i]),
             },
         );
-        assert.equal(res.status, 200, `turn ${i}: proxy answers 200`);
+        assert.equal(res.status, 200, `turn ${i}: ${await res.text()}`);
         const s = res.headers.get("x-bili-pf-seq");
         stamps.push(s !== null && /^\d+$/.test(s) ? Number(s) : null);
-        await res.arrayBuffer();
     }
     return stamps;
 }
 
+async function runPhase(h: Harness2, tag: string) {
+    const { proxy, origin, upstreamUrl } = await bringUp(h);
+    try {
+        const stamps = await runClient(origin, upstreamUrl, `obw-${tag}`, scriptTurns());
+        const memory = (await (await fetch(`${origin}/__bili/memory`)).json()) as {
+            breakdown: { lastMessages: number };
+        };
+        return { stamps, memory };
+    } finally {
+        h.store.cancelAll();
+        await closeServers([proxy, h.upstream], `obw ${tag}`);
+    }
+}
+
 test("#6752 watermark hit must not discard the restored output budget", async () => {
     const savedEnv = process.env[ENV];
+    const savedEgress = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     const roots: string[] = [];
     try {
+        // Обе фазы сравнивают старый протокол, в котором допустимы заголовки x-bili-pf-*.
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
         // ---------- PHASE A: feature OFF (legacy full-resend) ----------
         process.env[ENV] = "0";
         const ha0 = makeHarness("phase-a");
         roots.push(ha0.root);
-        const ha = await bringUp(ha0);
-        const ra = await runClient(
-            ha.origin,
-            ha.upstreamUrl,
-            "obw-phase-a",
-            scriptTurns(),
-        );
-        const memA = (await (await fetch(`${ha.origin}/__bili/memory`)).json()) as {
-            breakdown: { lastMessages: number };
-        };
-        ha0.store.cancelAll();
-        await closeServers([ha.proxy, ha0.upstream], "obw phase-a");
+        const { memory: memA } = await runPhase(ha0, "phase-a");
 
         // ---------- PHASE B: feature ON (fastpath stamped hits) ----------
         process.env[ENV] = "1";
         const hb0 = makeHarness("phase-b");
         roots.push(hb0.root);
-        const hb = await bringUp(hb0);
-        const rb = await runClient(
-            hb.origin,
-            hb.upstreamUrl,
-            "obw-phase-b",
-            scriptTurns(),
-        );
-        const memB = (await (await fetch(`${hb.origin}/__bili/memory`)).json()) as {
-            breakdown: { lastMessages: number };
-        };
-        hb0.store.cancelAll();
-        await closeServers([hb.proxy, hb0.upstream], "obw phase-b");
+        const { stamps: rb, memory: memB } = await runPhase(hb0, "phase-b");
 
         assert.equal(ha0.captured.length, 2, "legacy served both turns");
         assert.equal(hb0.captured.length, 2, "fastpath served both turns");
@@ -324,8 +318,9 @@ test("#6752 watermark hit must not discard the restored output budget", async ()
             32_768,
             "B turn 1: starved budget restored to the ceiling (watermark hit must not discard it)",
         );
-        void ra;
     } finally {
+        if (savedEgress === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedEgress;
         if (savedEnv === undefined) delete process.env[ENV];
         else process.env[ENV] = savedEnv;
         for (const root of roots) rmSync(root, { recursive: true, force: true });

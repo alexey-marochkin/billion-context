@@ -93,6 +93,7 @@ test("rebuildCoreForExport: skips the system row, degrades to null on corrupt/em
 test("#8453: an egress-only session exports its conversation from the op log (not header-only)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "eg-export-"));
     const store = openStore(dir);
+    let backend: SqliteBackend | undefined;
     const sid = "eg-export-1";
     try {
         const st = store.egressOpLogStore()!;
@@ -110,10 +111,9 @@ test("#8453: an egress-only session exports its conversation from the op log (no
         // `bili export` opens its OWN backend from index.db (export.ts
         // openBackend("sqlite", index)) — mirror that: close the live store's
         // handle, then read through a fresh UnifiedStore + SqliteBackend.
-        await store.flushAll();
-        store.cancelAll();
+        _resetStoreForTest();
         const unified = UnifiedStore.open(join(dir, "index.db"));
-        const backend = new SqliteBackend(unified);
+        backend = new SqliteBackend(unified);
         // Precondition: egress-only — the legacy messages table is absent.
         assert.deepEqual(await backend.getMessages(sid, { includeRetired: true }), [],
             "precondition: a 7-table egress session has no legacy messages rows");
@@ -136,8 +136,7 @@ test("#8453: an egress-only session exports its conversation from the op log (no
         assert.equal(typeof msgs[0]!.seq, "number", "seq carries the op-log message number");
     } finally {
         _resetStoreForTest();
-        // cancelAll() above already closed the unified handle (flushed first);
-        // a second closeQuietly() would double-close ("database is not open").
+        await backend?.close();
         rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });

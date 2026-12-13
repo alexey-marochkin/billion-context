@@ -88,6 +88,9 @@ const DSH_TRANSPORT_HEADERS = new Set([
     "x-stainless-retry-count", "x-stainless-runtime", "x-stainless-runtime-version",
 ]);
 
+// zcodeMemoryConversation различает основной диалог и фоновые запросы памяти.
+const ZCODE_MEMORY_HEADERS = new Set(["x-zcode-query-source", "x-zcode-session-type", "x-query-id"]);
+
 /**
  * Returns the request header names that are NOT on the allowlist, lowercased
  * and sorted. An empty array means the request header surface is on-protocol.
@@ -97,10 +100,12 @@ export function inspectProtocolHeaders(
     headers: Record<string, string | string[] | undefined>,
 ): string[] {
     const rejected: string[] = [];
-    const dsh = pluginAgentHeader(headers) === "dsh";
+    const agent = pluginAgentHeader(headers);
     for (const name of Object.keys(headers)) {
         const lower = name.toLowerCase();
-        if (dsh && DSH_TRANSPORT_HEADERS.has(lower)) continue;
+        if (agent === "dsh" && DSH_TRANSPORT_HEADERS.has(lower)) continue;
+        if (agent === "pi" && lower === "x-api-key") continue;
+        if (agent === "zcode" && ZCODE_MEMORY_HEADERS.has(lower)) continue;
         if (!PROTOCOL_HEADER_ALLOWLIST.has(lower)) {
             rejected.push(lower);
         }
