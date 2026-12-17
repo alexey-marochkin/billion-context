@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Bili 压缩策略",
+    "description": "bili 运行时禁用预设中的内置压缩。请勿单独停用此组件。"
+  }
+}

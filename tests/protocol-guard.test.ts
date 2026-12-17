@@ -26,6 +26,20 @@ import {
 const EG_ON = "1";
 const EG_OFF = "0";
 
+test("Pi и ZCode: заголовки авторизации и атрибуции разрешены только на своём канале", () => {
+    const memory = { "x-zcode-query-source": "project_memory_extract", "x-zcode-session-type": "other", "x-query-id": "q1" };
+    const headers = { ...memory, "x-api-key": "test", "x-request-id": "r1", "x-bili-pf-count": "4" };
+    assert.deepEqual(inspectProtocolHeaders({ ...headers, "x-bili-plugin": "zcode" }), ["x-api-key", "x-bili-pf-count", "x-request-id"]);
+    assert.deepEqual(inspectProtocolHeaders({ ...headers, "x-bili-plugin": "pi" }), ["x-bili-pf-count", ...Object.keys(memory), "x-request-id"].sort());
+    assert.deepEqual(inspectProtocolHeaders({ ...headers, "x-bili-plugin": "opencode" }), Object.keys(headers).sort());
+});
+
+test("DSH: заголовки Anthropic Messages не расширяют разрешения других клиентов", () => {
+    const sdk = { "anthropic-dangerous-direct-browser-access": "true", "anthropic-version": "2023-06-01", "x-api-key": "test", "x-stainless-timeout": "60" };
+    assert.deepEqual(inspectProtocolHeaders({ ...sdk, "x-bili-plugin": "dsh", traceparent: "test" }), ["traceparent"]);
+    assert.deepEqual(inspectProtocolHeaders({ ...sdk, "x-bili-plugin": "opencode" }), Object.keys(sdk).sort());
+});
+
 /** The exact header set of the owner's real opencode title-sidecar request.
  *  b3 / traceparent / x-opencode-client / x-opencode-project are injected
  *  junk; the rest is the legitimate envelope-protocol surface. */
@@ -111,6 +125,15 @@ test("inspectProtocolHeaders returns a sorted, de-duplicated-by-name list", () =
         "x-opencode-client": "c",
     });
     assert.deepEqual(rejected, ["b3", "tracestate", "x-opencode-client", "x-opencode-project"]);
+});
+
+test("DSH: заголовки pi-ai и Node не открывают старые каналы передачи истории", () => {
+    assert.deepEqual(inspectProtocolHeaders({ "x-bili-plugin": "1", "sec-fetch-mode": "cors" }), []);
+    const headers = { originator: "pi", "openai-beta": "responses=experimental", "chatgpt-account-id": "test", "x-client-request-id": "test", "content-encoding": "zstd",
+        "x-stainless-arch": "x64", "x-stainless-lang": "js", "x-stainless-os": "Windows", "x-stainless-package-version": "7.19.0",
+        "x-stainless-retry-count": "0", "x-stainless-runtime": "node", "x-stainless-runtime-version": "24" };
+    assert.deepEqual(inspectProtocolHeaders({ "x-bili-plugin": "dsh", ...headers, "x-bili-msg-ids": "test", b3: "x" }), ["b3", "x-bili-msg-ids"]);
+    assert.deepEqual(inspectProtocolHeaders({ "x-bili-plugin": "other", ...headers }), Object.keys(headers).sort());
 });
 
 test("protocolGuardApplies: fires only for plugin-lane traffic with egress on", () => {

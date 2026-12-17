@@ -31,6 +31,7 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "accept",
     "accept-encoding",
     "accept-language",
+    "sec-fetch-mode", // Node fetch добавляет автоматически, включая запросы Responses.
     "authorization",
     "cookie",
     "host",
@@ -78,6 +79,18 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "x-bili-ws-lane",
 ]);
 
+// Node и pi-ai передают эти заголовки при переходе Codex между WebSocket и SSE.
+const DSH_TRANSPORT_HEADERS = new Set([
+    "content-encoding", "originator", "openai-beta", "chatgpt-account-id", "x-client-request-id",
+    // Заголовки Anthropic Messages, которые отправляет pi-ai в DSH.
+    "anthropic-dangerous-direct-browser-access", "anthropic-version", "x-api-key", "x-stainless-timeout",
+    "x-stainless-arch", "x-stainless-lang", "x-stainless-os", "x-stainless-package-version",
+    "x-stainless-retry-count", "x-stainless-runtime", "x-stainless-runtime-version",
+]);
+
+// zcodeMemoryConversation различает основной диалог и фоновые запросы памяти.
+const ZCODE_MEMORY_HEADERS = new Set(["x-zcode-query-source", "x-zcode-session-type", "x-query-id"]);
+
 /**
  * Returns the request header names that are NOT on the allowlist, lowercased
  * and sorted. An empty array means the request header surface is on-protocol.
@@ -87,8 +100,12 @@ export function inspectProtocolHeaders(
     headers: Record<string, string | string[] | undefined>,
 ): string[] {
     const rejected: string[] = [];
+    const agent = pluginAgentHeader(headers);
     for (const name of Object.keys(headers)) {
         const lower = name.toLowerCase();
+        if (agent === "dsh" && DSH_TRANSPORT_HEADERS.has(lower)) continue;
+        if (agent === "pi" && lower === "x-api-key") continue;
+        if (agent === "zcode" && ZCODE_MEMORY_HEADERS.has(lower)) continue;
         if (!PROTOCOL_HEADER_ALLOWLIST.has(lower)) {
             rejected.push(lower);
         }

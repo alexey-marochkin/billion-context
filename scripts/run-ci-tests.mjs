@@ -161,7 +161,17 @@ if (unregistered.length > 0) {
 // inspect). Unsharded => the whole suite, exactly as before.
 const shard = parseShard();
 let selectedFiles = allFiles;
-if (shard) {
+if (process.env.DEVOS_QUICK === "1") {
+    selectedFiles = [
+        "dsh-fold", "dsh-native", "dsh-settings-ui", "web-i18n", "protocol-guard",
+        "responses-ws-http-fallback", "e2e-grow-compress", "egress-export-jsonl",
+        "issue2672-preflight-blocked-split", "issue5874-2x2-p3",
+        "issue5403-watermark-fastpath", "issue6752-watermark-output-budget-restore",
+        "issue7146-image-byte-trigger", "issue7574-deferred-body-materialize", "zcode-memory-isolation",
+    ].map(name => `tests/${name}.test.ts`);
+    for (const file of selectedFiles) if (!allFiles.includes(file)) die(`Missing smoke test: ${file}`);
+    console.log(`[ci-tests] DevOS smoke: ${selectedFiles.length} files`);
+} else if (shard) {
     selectedFiles = partitionAll(allFiles, shard.n)[shard.i - 1];
     console.log(
         `[ci-tests] shard ${shard.i}/${shard.n}: ${selectedFiles.length}/${allFiles.length} files ` +
@@ -182,7 +192,7 @@ execFileSync(npmCmd, ["run", "pretest"], { cwd: root, stdio: "inherit", shell: p
 // hermetic data roots #5107, CI zone-slot ports #3182, then tsx). Shared by
 // the main phase and the isolated diagnostic re-run so the latter sees the
 // SAME environment as the in-phase run.
-const PRELOAD_ARGS = ["--import", "./tests/preload-storage-baseline.mjs", "--import", "./tests/preload-test-env.mjs", "--import", "./tests/preload-zone-slot.mjs", "--import", "tsx"];
+const PRELOAD_ARGS = ["--import", "./scripts/ci-file-deadline.mjs", "--import", "./tests/preload-storage-baseline.mjs", "--import", "./tests/preload-test-env.mjs", "--import", "./tests/preload-zone-slot.mjs", "--import", "tsx"];
 
 const MAX_CAPTURE = 32 * 1024 * 1024; // bound in-memory capture; real runs are MB-scale
 

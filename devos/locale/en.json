@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Billion Context — DevOS",
+    "description": "Compresses history before moving to a smaller window. Use /acp for status and /compact 200k to target 200,000 tokens. Summaries consume model quota. Do not install alongside the original."
+  }
+}

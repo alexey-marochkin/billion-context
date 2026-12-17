@@ -177,7 +177,7 @@ export function describeChannel(version: string, info: BuildInfo, pin: PinRecord
     let base: string;
     if (thisPin?.source) base = `git source (bili install ${thisPin.source.ref} @ ${thisPin.source.sha.slice(0, 8)})`;
     else if (info.channel === "dev" && info.source) base = `git source (built from git ${info.source.ref})`;
-    else if (info.channel === "main") base = "npm registry (billion-context)";
+    else if (info.channel === "main") base = `npm registry (${PACKAGE_NAME})`;
     else if (info.channel === "dev") base = "source build (not from npm)";
     else base = `channel "${info.channel}" (unrecognized)`;
     if (thisPin && !thisPin.source) base += " — manually pinned (bili pin)";

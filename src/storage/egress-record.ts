@@ -1316,7 +1316,7 @@ export function recordEgressGenerationOrphan(args: {
  *  table must not brick the message plane; the ledger re-diffs from the
  *  stored replica next turn). `null` = nothing to write. Otherwise the
  *  ready-to-append batch plus its kstate residual sidecar. */
-function computeFoldBlockPlan(
+export function computeFoldBlockPlan(
     store: EgressOpLogStore,
     sessionId: string,
     ledger: EgressBlockLedgerInput,

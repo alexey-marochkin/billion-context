@@ -65,7 +65,7 @@ const FAIL_ABOVE_CHARS = 12_000;
 // are rejected at preview, so a recovered chunk below this was not a real fold.
 const MIN_COMPRESS_RANGE_CHARS = 5_000;
 
-type Call = { stream: boolean; summary: boolean; contentChars: number; failed: boolean; hasMarker: boolean };
+type Call = { stream: boolean; summary: boolean; contentChars: number; failed: boolean; hasMarker: boolean; sourceSummaries: number };
 
 function sse(event: string, data: unknown): string {
     return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -128,7 +128,8 @@ function makeUpstream(calls: Call[], failAboveChars: number): http.Server {
             const parsed = parseBody(Buffer.concat(chunks).toString("utf8"));
             const content = isSummaryCall(parsed) ? inputContent(parsed) : "";
             const failed = isSummaryCall(parsed) && content.length > failAboveChars;
-            calls.push({ stream: parsed.stream === true, summary: isSummaryCall(parsed), contentChars: content.length, failed, hasMarker: content.includes(PROTECT_MARKER) });
+            const sourceSummaries = content.split(SUMMARY_TEXT).length - 1;
+            calls.push({ stream: parsed.stream === true, summary: isSummaryCall(parsed), contentChars: content.length, failed, hasMarker: content.includes(PROTECT_MARKER), sourceSummaries });
             if (isSummaryCall(parsed) && parsed.stream !== true) {
                 res.writeHead(400, { "content-type": "application/json" });
                 res.end(JSON.stringify({ detail: "Stream must be set to true" }));
@@ -250,14 +251,12 @@ test("#2672 halving midpoint on a protected message: halves snap past the BLOCKE
         const succeeded = summaries.filter((c) => !c.failed);
         assert.ok(failed.length >= 1, `expected the oversized chunk to fail first, got ${JSON.stringify(summaries)}`);
         assert.ok(failed.every((c) => c.contentChars > FAIL_ABOVE_CHARS), "only oversized chunks may fail");
-        // At least one boundary-snapped half must have folded; the walk may
-        // stop after the first if that alone closes the gap to the window.
+        // Минимум относится к исходному тексту, а повторное сжатие объединяет две готовые сводки.
+        const halves = succeeded.filter((c) => c.sourceSummaries === 0);
+        assert.equal(halves.length, 2, `both halves must recover, got ${JSON.stringify(summaries)}`);
+        assert.deepEqual(succeeded.map((c) => c.sourceSummaries), [0, 0, 2], "distillation must consume both recovered summaries");
         assert.ok(
-            succeeded.length >= 1,
-            `a smaller chunk must recover via its own summary, got ${JSON.stringify(summaries)}`,
-        );
-        assert.ok(
-            succeeded.every((c) => c.contentChars <= FAIL_ABOVE_CHARS && c.contentChars >= MIN_COMPRESS_RANGE_CHARS),
+            halves.every((c) => c.contentChars <= FAIL_ABOVE_CHARS && c.contentChars >= MIN_COMPRESS_RANGE_CHARS),
             `recovered chunks must be real sub-spans (>= minCompressRange, <= failing size), got ${JSON.stringify(summaries)}`,
         );
         assert.ok(

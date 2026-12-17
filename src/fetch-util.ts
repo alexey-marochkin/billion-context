@@ -159,7 +159,7 @@ export function _directDispatcherForTest(timeoutMs: number): Agent {
  *  exported `Dispatcher`. We Omit that field and re-add it as a plain
  *  `object` so any Dispatcher-shaped value (ProxyAgent from either source)
  *  is accepted, without `as any`. */
-export type FetchOptions = Omit<RequestInit, "dispatcher"> & { dispatcher?: object };
+export type FetchOptions = Omit<RequestInit, "dispatcher"> & { dispatcher?: object; summaryRequest?: boolean };
 
 /** The content-codings Node's fetch (undici) transparently decodes while
  *  consuming a response body. Anything else (zstd, x-deflate, compress, ...)

@@ -1,4 +1,4 @@
-import { MESSAGES } from "./i18n.js";
+import { LOCALES, MESSAGES, resolveLocale } from "./i18n.js";
 import { makeMdRender } from "./mdrender.js";
 
 // #3572 (client half): the server accepts JSONC config files (comments +
@@ -164,15 +164,13 @@ export const WEB_CLIENT = `(function () {
         // and in host contexts with no location global at all (test harnesses).
         const search = typeof location !== "undefined" ? location.search || "" : "";
         const pinMatch = /[?&]lang=([^&]*)/i.exec(search);
-        const pinned = pinMatch && pinMatch[1] ? pinMatch[1] : null;
-        if (pinned === "zh" || pinned === "zh-CN") locale = "zh-CN";
-        else if (pinned === "en" || pinned === "ko") locale = pinned;
-        else {
-            const saved = localStorage.getItem("bili-language");
-            if (saved === "en" || saved === "zh-CN" || saved === "ko") locale = saved;
-            else if (/^en([-_]|$)/i.test(navigator.language || "")) locale = "en";
-            else if (/^ko([-_]|$)/i.test(navigator.language || "")) locale = "ko";
+        const resolveLocale = ${resolveLocale.toString()};
+        let preferred = resolveLocale(pinMatch && pinMatch[1]);
+        if (!preferred) {
+            try { preferred = resolveLocale(localStorage.getItem("bili-language")); } catch (e) {}
         }
+        const browser = typeof location !== "undefined" && typeof navigator !== "undefined" ? navigator.language : "";
+        locale = preferred || resolveLocale((browser || "").split(/[-_]/)[0].toLowerCase()) || "zh-CN";
     } catch (e) {}
     // #3373: when the panel is served through a host relay under a path
     // prefix (e.g. /app/dsh/__bili/…), the wire root is that prefixed path,
@@ -213,14 +211,14 @@ export const WEB_CLIENT = `(function () {
         if (packSelEl && prev && packNames.includes(prev)) packSelEl.value = prev;
         if (rerenderQuick) rerenderQuick();
     }
-    const LOCALE_CYCLE = ["zh-CN", "en", "ko"];
-    const LOCALE_NAMES = { "zh-CN": "中文", en: "English", ko: "한국어" };
+    const LOCALE_CYCLE = ${JSON.stringify(LOCALES)};
+    const LOCALE_NAMES = { "zh-CN": "中文", en: "English", ko: "한국어", ru: "Русский" };
     function nextLocale() {
         return LOCALE_CYCLE[(LOCALE_CYCLE.indexOf(locale) + 1) % LOCALE_CYCLE.length];
     }
     function t(key, vars) {
         let text = MESSAGES[locale][key];
-        if (text === undefined && locale === "ko") text = MESSAGES.en[key];
+        if (text === undefined) text = MESSAGES.en[key];
         if (text === undefined) text = MESSAGES["zh-CN"][key];
         if (text === undefined) text = key;
         if (vars) for (const name of Object.keys(vars)) text = text.split("{" + name + "}").join(String(vars[name]));
@@ -242,7 +240,7 @@ export const WEB_CLIENT = `(function () {
             const suspected = s.indexOf("[suspected]") >= 0;
             const si = s.lastIndexOf("[suspected]");
             if (si >= 0) s = s.slice(0, si);
-            return s.trim() + (suspected ? " [suspected]" : "");
+            return s.trim() + (suspected ? " [" + t("conflict.suspected") + "]" : "");
         }
         const at = Number(e.at);
         const time = Number.isFinite(at) ? new Date(at).toISOString().slice(0, 16).replace("T", " ") + "Z" : "?";
@@ -268,7 +266,7 @@ export const WEB_CLIENT = `(function () {
             if (x.plugin || shown.filter((y) => !y.plugin).length < 4) shown.push(x);
             else hidden += 1;
         }
-        let line = c.events + " event(s) in " + c.sessions + " session(s)" + (kinds ? ": " + kinds : "");
+        let line = t("conflict.summary", { events: c.events, sessions: c.sessions }) + (kinds ? ": " + kinds : "");
         // #2324: the split is record RECENCY, not liveness — "active" read as a running conflict.
         if (typeof c.active === "number" && typeof c.historical === "number") {
             line += " · " + t("conflict.age_active", { n: c.active }) + " · " + t("conflict.age_historical", { n: c.historical });
@@ -276,7 +274,7 @@ export const WEB_CLIENT = `(function () {
         if (shown.length > 0) {
             line += " — " + shown.map((x) => escapeHtml(x.name) + (x.n > 1 ? "×" + x.n : "")).join(" · ");
         }
-        if (hidden > 0) line += " · …+" + hidden + " more (the conflicts field of GET /__bili/stats)";
+        if (hidden > 0) line += " · " + t("conflict.more", { n: hidden });
         return line;
     }
     // #2324/#2545: pick the banner title/risk wording from the ledger EVIDENCE TIERS.
@@ -448,9 +446,9 @@ export const WEB_CLIENT = `(function () {
         if (typeof v === "string") return v;
         if (v && typeof v === "object") {
             if (v[locale] !== undefined && typeof v[locale] === "string") return v[locale];
-            if (locale === "ko" && typeof v.en === "string") return v.en;
+            if (locale === "ru" && typeof v["ru-RU"] === "string") return v["ru-RU"];
+            if (typeof v.en === "string") return v.en;
             if (v["zh-CN"] !== undefined && typeof v["zh-CN"] === "string") return v["zh-CN"];
-            if (v.en !== undefined && typeof v.en === "string") return v.en;
             const vals = Object.values(v);
             const first = vals.find((x) => typeof x === "string");
             if (first !== undefined) return first;
@@ -543,15 +541,19 @@ export const WEB_CLIENT = `(function () {
         const then = typeof iso === "number" ? iso : Date.parse(String(iso));
         if (isNaN(then)) return escapeHtml(String(iso));
         const s = Math.max(0, (Date.now() - then) / 1000);
-        if (s < 60) return Math.floor(s) + "s";
-        if (s < 3600) return Math.floor(s / 60) + "m";
-        if (s < 86400) return Math.floor(s / 3600) + "h";
-        return Math.floor(s / 86400) + "d";
+        if (s < 60) return t("time.sec", { n: Math.floor(s) });
+        if (s < 3600) return t("time.min", { n: Math.floor(s / 60) });
+        if (s < 86400) return t("time.hour", { n: Math.floor(s / 3600) });
+        return t("time.day", { n: Math.floor(s / 86400) });
+    }
+    function cadence(ms) {
+        return ms >= 60_000 ? t("time.min", { n: Math.round(ms / 60_000) }) : t("time.sec", { n: Math.round(ms / 1000) });
     }
     function fmtDT(ms) {
         const d = new Date(ms || 0);
         const p = (v) => String(v).padStart(2, "0");
-        return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+        const day = locale === "ru" ? p(d.getDate()) + "." + p(d.getMonth() + 1) : p(d.getMonth() + 1) + "-" + p(d.getDate());
+        return day + " " + p(d.getHours()) + ":" + p(d.getMinutes());
     }
 
     function hostOf(u) {
@@ -741,7 +743,7 @@ export const WEB_CLIENT = `(function () {
             + (s.parentSessionId ? ' <span class="badge proto" title="' + escapeHtml(t("ses.badge_child_tip")) + '">' + t("ses.badge_child") + "</span>" : "")
             + (s.selfHeal ? ' <span class="badge live" style="background:#8a6d3b" title="' + escapeHtml(t("det.self_heal_tip")) + '">' + t("det.self_heal_short") + "</span>" : "")
             + (s.autoModeForge ? ' <span class="badge live" style="background:#6d3b8a" title="' + escapeHtml(t("det.auto_mode_forge_tip")) + '">' + t("det.auto_mode_forge_short") + "</span>" : "")
-+ (s.keepalive ? ' <span class="badge live" style="background:#3b6d8a" title="' + escapeHtml(t("det.keepalive_tip") + " · " + s.keepalive.tierLabel + " · " + (s.keepalive.cadenceMs >= 60_000 ? Math.round(s.keepalive.cadenceMs / 60_000) + "min" : Math.round(s.keepalive.cadenceMs / 1000) + "s") + (s.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(s.keepalive.lastHitAt).toISOString()) : "")) + '">' + t("det.keepalive_short") + "×" + s.keepalive.pingCount + "</span>" : "")
++ (s.keepalive ? ' <span class="badge live" style="background:#3b6d8a" title="' + escapeHtml(t("det.keepalive_tip") + " · " + s.keepalive.tierLabel + " · " + cadence(s.keepalive.cadenceMs) + (s.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(s.keepalive.lastHitAt).toISOString()) : "")) + '">' + t("det.keepalive_short") + "×" + s.keepalive.pingCount + "</span>" : "")
             // #5796: long-running session — host-side history only grows, per-step cost climbs; badge points at the actionable exit.
             + (s.slowSession ? ' <span class="badge live" style="background:#8a3b3b" title="' + escapeHtml(t("ses.slow_tip", { n: fmtW(s.slowSession.requests) })) + '">' + t("ses.slow_short") + "</span>" : "")
             + '<span class="row-id">' + escapeHtml(s.id) + "</span></a>";
@@ -1031,7 +1033,7 @@ function changelogCatOf(rawLine) {
         set("up-running", st.running || "?");
         set("up-disk", st.disk || t("common.none"));
         set("up-latest", upNewestVersion(st.notices) || t("common.none"));
-        set("up-last-check", st.lastCheckAt ? new Date(st.lastCheckAt).toLocaleString() : t("common.none"));
+        set("up-last-check", st.lastCheckAt ? new Date(st.lastCheckAt).toLocaleString(locale) : t("common.none"));
         const hint = $("up-pending-hint");
         if (hint) hint.hidden = !st.pendingRestart;
         renderNotices(Array.isArray(st.notices) ? st.notices : []);
@@ -1052,7 +1054,7 @@ function changelogCatOf(rawLine) {
             const p = (st && typeof st.pin === "object") ? st.pin : {};
             let txt;
             if (p.active) {
-                txt = p.until ? t("up.pin_active_until", { v: String(p.version || ""), until: new Date(p.until).toLocaleString() }) : t("up.pin_active_indef", { v: String(p.version || "") });
+                txt = p.until ? t("up.pin_active_until", { v: String(p.version || ""), until: new Date(p.until).toLocaleString(locale) }) : t("up.pin_active_indef", { v: String(p.version || "") });
             } else {
                 txt = t("up.pin_none");
             }
@@ -1196,7 +1198,7 @@ function changelogCatOf(rawLine) {
             const r = await json(API_ROOT + "/update/install", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ version: version }) });
             if (r.already) showUpdateResult(t("up.already_in_flight"), true);
             else if (r.ok) showUpdateResult(t("up.installed", { v: version }), true);
-            else showUpdateResult(String(r.error || t("toast.failed", { msg: "install failed" })), false);
+            else showUpdateResult(String(r.error || t("up.install_failed")), false);
         } catch (e) {
             showUpdateResult(e.message, false);
         } finally {
@@ -1233,7 +1235,7 @@ function changelogCatOf(rawLine) {
         try {
             const r = await json(API_ROOT + "/update/pin", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(duration ? { duration } : {}) });
             if (r.ok) showPinResult(t("up.pin_ok", { v: String(r.version || "") }), true);
-            else showPinResult(String(r.error || t("toast.failed", { msg: "pin failed" })), false);
+            else showPinResult(String(r.error || t("up.pin_failed")), false);
         } catch (e) {
             showPinResult(e.message, false);
         } finally {
@@ -1249,7 +1251,7 @@ function changelogCatOf(rawLine) {
         try {
             const r = await json(API_ROOT + "/update/pin/clear", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
             if (r.ok) showPinResult(t("up.unpin_ok"), true);
-            else showPinResult(String(r.error || t("toast.failed", { msg: "unpin failed" })), false);
+            else showPinResult(String(r.error || t("up.unpin_failed")), false);
         } catch (e) {
             showPinResult(e.message, false);
         } finally {
@@ -1265,7 +1267,7 @@ function changelogCatOf(rawLine) {
         try {
             const r = await json(API_ROOT + "/update/check", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
             if (r.already) showUpdateResult(t("up.already_in_flight"), true);
-            else if (!r.ok) showUpdateResult(String(r.error || t("toast.failed", { msg: "check failed" })), false);
+            else if (!r.ok) showUpdateResult(String(r.error || t("up.check_failed")), false);
             else if (r.status === "update-available") showUpdateResult(t("up.check_available", { v: String(r.candidate || r.latest || "") }) + (r.note ? " · " + String(r.note) : ""), true);
             else if (r.status === "up-to-date") showUpdateResult(t("up.check_up_to_date"), true);
             else if (r.status === "blocked-advisory") showUpdateResult(t("up.check_blocked", { v: String(r.latest || "") }), true);
@@ -1429,7 +1431,7 @@ function changelogCatOf(rawLine) {
                         try {
                             const r = await json(API_ROOT + "/update/install", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ version: u.version }) });
                             if (r && (r.ok || r.already)) btn.textContent = t("sys.update_done", { version: u.version });
-                            else { btn.textContent = String((r && r.error) || "install failed"); btn.disabled = false; }
+                            else { btn.textContent = String((r && r.error) || t("up.install_failed")); btn.disabled = false; }
                         } catch (e) {
                             btn.textContent = String((e && e.message) || e);
                             btn.disabled = false;
@@ -1492,7 +1494,7 @@ function changelogCatOf(rawLine) {
             const show = degraded.length > 0 && ((d.overview || {}).live || 0) === 0;
             if (show) {
                 const [agent, entry] = degraded[0];
-                const sinceText = entry.since > 0 ? new Date(entry.since).toLocaleString() : "?";
+                const sinceText = entry.since > 0 ? new Date(entry.since).toLocaleString(locale) : "?";
                 attEl.hidden = false;
                 attEl.classList.add("show");
                 attEl.innerHTML = "<strong>" + escapeHtml(t("sys.attribution_broken", { agent: agent, n: entry.refusals })) + "</strong>"
@@ -2481,6 +2483,9 @@ function changelogCatOf(rawLine) {
   return '<svg viewBox="0 0 ' + W + " " + H + '" xmlns="http://www.w3.org/2000/svg" role="img">' + parts.join("") + "</svg>";
 }
 
+    function chartSample(l, hit) {
+        return t("det.chart_sample", { input: fmtW(l.input || 0), cached: fmtW(l.cached || 0), missed: fmtW((l.input || 0) - (l.cached || 0)), hit });
+    }
     function trajectorySvg(lines, folds, win, baseIn, seamEvents) {
         lines = (lines || []).filter((l) => Boolean(l));
         if (!lines.length) return "";
@@ -2528,7 +2533,7 @@ function changelogCatOf(rawLine) {
             const hitPctLine = (l.input || 0) > 0 ? ((l.cached || 0) / l.input * 100).toFixed(1) + "%" : t("common.none");
             hovers += '<rect x="' + x0.toFixed(1) + '" y="' + PT + '" width="' + Math.max(1, x1 - x0).toFixed(1) + '" height="' + ih + '" fill="transparent"><title>'
                 + (l.seq != null ? "#" + l.seq + " · " : "") + dt(l.at)
-                + "\\nin " + fmtW(l.input || 0) + " · cached " + fmtW(l.cached || 0) + " · missed " + fmtW((l.input || 0) - (l.cached || 0)) + " · hit " + hitPctLine
+                + "\\n" + chartSample(l, hitPctLine)
                 + (c === "new" ? "" : "\\n" + t(CAUSE_KEY[c])) + "</title></rect>";
         });
         const foldMarks = foldMarkLines(folds, lines, x, PT, ih);
@@ -2603,7 +2608,7 @@ function changelogCatOf(rawLine) {
             const hitTxt = v == null ? t("common.none") : v.toFixed(1) + "%";
             hovers += '<rect x="' + x0.toFixed(1) + '" y="' + PT + '" width="' + Math.max(1, x1 - x0).toFixed(1) + '" height="' + ih + '" fill="transparent"><title>'
                 + (l.seq != null ? "#" + l.seq + " · " : "") + dt(l.at)
-                + "\\nin " + fmtW(l.input || 0) + " · cached " + fmtW(l.cached || 0) + " · missed " + fmtW((l.input || 0) - (l.cached || 0)) + " · hit " + hitTxt
+                + "\\n" + chartSample(l, hitTxt)
                 + (c === "new" ? "" : "\\n" + t(CAUSE_KEY[c])) + "</title></rect>";
         });
         // Accent placeholder dot only when the sample carries no cause dot of its own —
@@ -2962,6 +2967,14 @@ function changelogCatOf(rawLine) {
     // plain text — raw backticks, no tables, no highlighting anywhere.
     const handoffCopyBlobs = [];
     const HC_ROLE_ICON = { user: "\ud83d\udc64", assistant: "\ud83e\udd16", tool: "\ud83d\udee0" };
+    function roleLabel(role) {
+        if (role === "user") return t("role.user");
+        if (role === "assistant") return t("role.assistant");
+        if (role === "tool") return t("role.tool");
+        if (role === "system") return t("role.system");
+        if (role === "developer") return t("role.developer");
+        return role || "";
+    }
     function hcDetectLang(payload) {
         const t2 = payload.trim();
         if (!t2) return "text";
@@ -3061,7 +3074,7 @@ function changelogCatOf(rawLine) {
             const role = b.role === "user" || b.role === "assistant" || b.role === "tool" ? b.role : "assistant";
             const segs = splitHandoffBody(b.lines, role);
             const body = [];
-            if (!segs.length) body.push('<div class="dim small">_(empty)_</div>');
+            if (!segs.length) body.push('<div class="dim small">' + t("common.empty") + "</div>");
             for (const s of segs) {
                 if (s.type === "think") {
                     const n = s.lines.filter((x) => x.trim() !== "").length;
@@ -3072,7 +3085,7 @@ function changelogCatOf(rawLine) {
                     body.push(renderHcTool(s));
                 }
             }
-            html.push('<div class="hcard hc-' + role + '"><div class="hc-head"><span class="hc-badge hc-badge-' + role + '">' + (HC_ROLE_ICON[role] || "") + " " + role.charAt(0).toUpperCase() + role.slice(1) + '</span></div><div class="hc-body">' + body.join("") + "</div></div>");
+            html.push('<div class="hcard hc-' + role + '"><div class="hc-head"><span class="hc-badge hc-badge-' + role + '">' + (HC_ROLE_ICON[role] || "") + " " + roleLabel(role) + '</span></div><div class="hc-body">' + body.join("") + "</div></div>");
         }
         for (const sec of sections) {
             html.push('<div class="hdoc-sub">' + escapeHtml(sec.title) + "</div>");
@@ -3276,7 +3289,7 @@ function changelogCatOf(rawLine) {
                 const tags = m.toolName ? '<span class="badge">' + escapeHtml(m.toolName) + "</span>" : "";
                 html += '<li><button class="msg-row" data-ref="' + escapeHtml(m.ref) + '">'
                     + '<span class="mref mono">' + escapeHtml(m.ref) + "</span>"
-                    + '<span class="badge">' + escapeHtml(m.role || "") + "</span>" + tags
+                    + '<span class="badge">' + escapeHtml(roleLabel(m.role)) + "</span>" + tags
                     + '<span class="mprev">' + escapeHtml(m.preview || "") + "</span></button>"
                     + '<div class="msg-body" hidden></div></li>';
             });
@@ -3340,7 +3353,7 @@ function changelogCatOf(rawLine) {
                 const tags = m.toolName ? '<span class="badge">' + escapeHtml(m.toolName) + "</span>" : "";
                 html += '<li><button class="msg-row" data-ref="' + escapeHtml(m.ref) + '">'
                     + '<span class="mref mono">' + escapeHtml(m.ref) + "</span>"
-                    + '<span class="badge">' + escapeHtml(m.role || "") + "</span>" + tags
+                    + '<span class="badge">' + escapeHtml(roleLabel(m.role)) + "</span>" + tags
                     + '<span class="mprev">' + escapeHtml(m.preview || "") + "</span></button>"
                     + '<div class="msg-body" hidden></div></li>';
             });
@@ -3425,7 +3438,7 @@ function changelogCatOf(rawLine) {
         if (d.selfHeal) kv(parts, t("det.self_heal"), (d.selfHeal.action === "degrade-to-proxy" ? t("det.self_heal_degrade_to_proxy") : t("det.self_heal_suppress_nudge")) + " · " + d.selfHeal.detected + " · " + timeAgo(d.selfHeal.since), true);
         // #2740: session-level notice — auto-mode verdicts here are bili-local, not model judgments.
         if (d.autoModeForge) kv(parts, t("det.auto_mode_forge"), t("det.auto_mode_forge_local") + " · " + d.autoModeForge.count + "×" + (d.autoModeForge.lastVariant || "?") + " · " + timeAgo(d.autoModeForge.lastAt), true);
-if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + (d.keepalive.cadenceMs >= 60_000 ? Math.round(d.keepalive.cadenceMs / 60_000) + "min" : Math.round(d.keepalive.cadenceMs / 1000) + "s") + " · " + t("det.keepalive_pings") + " " + d.keepalive.pingCount + (d.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(d.keepalive.lastHitAt).toISOString()) : ""), true);
+if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + cadence(d.keepalive.cadenceMs) + " · " + t("det.keepalive_pings") + " " + d.keepalive.pingCount + (d.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(d.keepalive.lastHitAt).toISOString()) : ""), true);
         kv(parts, t("common.upstream"), hostOf(d.upstreamOrigin) || null, true);
         kv(parts, t("det.version"), d.biliVersion || null, true);
         // #2671: absent stamp = no db copy (legacy/blocked/pre-feature) — render
@@ -3946,20 +3959,20 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     function buildBlockMd(b) {
         const rr = refRangeOf(b);
         const L = [];
-        L.push("## Block " + b.blockId + (b.topic ? " — " + b.topic : "") + (b.active ? "" : " (inactive)"));
+        L.push("## " + t("det.block_heading", { id: b.blockId }) + (b.topic ? " — " + b.topic : "") + (b.active ? "" : " (" + t("det.block_inactive") + ")"));
         L.push("");
-        L.push("tier " + b.tier + " · ~" + fmtW(b.compressedTokens) + " tokens" + (b.createdAt ? " · " + fmtDT(b.createdAt) : "") + (rr ? " · " + rr : "") + (b.external ? " · ⚡" + t("det.block_external") : ""));
+        L.push(t("det.block_stats", { tier: b.tier, n: fmtW(b.compressedTokens) }) + (b.createdAt ? " · " + fmtDT(b.createdAt) : "") + (rr ? " · " + rr : "") + (b.external ? " · ⚡" + t("det.block_external") : ""));
         L.push("");
         L.push(String(b.summary || "").trim());
         return L.join("\\n");
     }
     function buildBlocksMd(d) {
         const L = [];
-        L.push("# billion-context compression blocks");
+        L.push("# billion-context — " + t("det.blocks_title"));
         L.push("");
-        if (d.title) L.push("- title: " + d.title);
-        L.push("- session id: " + d.id);
-        L.push("- blocks: " + d.blockDetails.length + " (" + d.blockDetails.filter((x) => x.active).length + " active)");
+        if (d.title) L.push("- " + t("common.title") + ": " + d.title);
+        L.push("- " + t("report.session_id") + ": " + d.id);
+        L.push("- " + t("det.blocks_count", { total: d.blockDetails.length, active: d.blockDetails.filter((x) => x.active).length }));
         d.blockDetails.forEach((b) => { L.push(""); L.push(buildBlockMd(b)); });
         return L.join("\\n");
     }
@@ -3985,10 +3998,10 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                     ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, outW, outH);
                     ctx.drawImage(img, 0, 0, outW, outH);
                     URL.revokeObjectURL(url);
-                    canvas.toBlob(function (b) { b ? resolve(b) : reject(new Error("PNG encode failed")); }, "image/png");
+                    canvas.toBlob(function (b) { b ? resolve(b) : reject(new Error(t("det.png_failed"))); }, "image/png");
                 } catch (e) { URL.revokeObjectURL(url); reject(e); }
             };
-            img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("SVG rasterize failed")); };
+            img.onerror = function () { URL.revokeObjectURL(url); reject(new Error(t("det.svg_failed"))); };
             img.src = url;
         });
     }
@@ -4002,7 +4015,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             busy(mdBtn, true);
             try {
                 var r = await json(API_ROOT + "/session-report?format=md&" + q);
-                if (!r || typeof r.md !== "string") throw new Error("no report");
+                if (!r || typeof r.md !== "string") throw new Error(t("det.no_report"));
                 downloadUrl(URL.createObjectURL(new Blob([r.md], { type: "text/markdown;charset=utf-8" })), base + ".md");
             } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(mdBtn, false); }
         });
@@ -4010,7 +4023,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             busy(pngBtn, true);
             try {
                 var r = await json(API_ROOT + "/session-report?format=svg&" + q);
-                if (!r || !r.svg) throw new Error("no report");
+                if (!r || !r.svg) throw new Error(t("det.no_report"));
                 var blob = await svgToPngBlob(r.svg, r.w || 920, r.h || 800);
                 downloadUrl(URL.createObjectURL(blob), base + ".png");
             } catch (e) { toast(t("toast.failed", { msg: e.message }), "err"); } finally { busy(pngBtn, false); }
@@ -4364,7 +4377,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const grab = async () => {
             const r = await json(API_ROOT + "/cache-report?session=" + encodeURIComponent(d.id));
             const rep = r && Array.isArray(r.reports) && r.reports[0] ? r.reports[0].report : null;
-            if (!rep) throw new Error("no cache report for this session yet");
+            if (!rep) throw new Error(t("det.no_cache_report"));
             return rep;
         };
         copyB.addEventListener("click", async () => {
@@ -4715,7 +4728,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             PCK_VALUES.forEach((name) => {
                 const o = document.createElement("option");
                 o.value = name;
-                o.textContent = name;
+                o.textContent = name === "auto" ? t("cfg.q_tiers_auto") : t(name === "enabled" ? "cfg.pt_on" : "cfg.pt_off");
                 pckSel.appendChild(o);
             });
             if (!PCK_VALUES.includes(pcv)) {
@@ -4733,7 +4746,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             WM_VALUES.forEach((name) => {
                 const o = document.createElement("option");
                 o.value = name;
-                o.textContent = name;
+                o.textContent = name === "default" ? t("cfg.default") : t(name === "on" ? "cfg.pt_on" : "cfg.pt_off");
                 wmSel.appendChild(o);
             });
             if (wf !== undefined && !WM_VALUES.includes(wmv)) {
@@ -5783,8 +5796,8 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const pu = $("proxy-url");
         if (pu) pu.value = ((up && up.proxy) || cfg.upstreamProxy || "").replace(new RegExp("/+$"), "");
         const st = $("up-state");
-        if (up && up.connected === true) { st.className = "badge ok"; st.textContent = "ok · " + (up.checkedAt ? timeAgo(up.checkedAt) : ""); }
-        else if (up && up.connected === false) { st.className = "badge warn"; st.textContent = up.error ? String(up.error) : "error"; }
+        if (up && up.connected === true) { st.className = "badge ok"; st.textContent = t("cfg.connected") + (up.checkedAt ? " · " + timeAgo(up.checkedAt) : ""); }
+        else if (up && up.connected === false) { st.className = "badge warn"; st.textContent = up.error ? String(up.error) : t("cfg.connect_error"); }
         else { st.className = "badge disk"; st.textContent = t("cfg.untested"); }
     }
 
@@ -5881,12 +5894,15 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const tog = $("language-toggle");
         if (tog) tog.addEventListener("click", () => {
             locale = nextLocale();
-            try { localStorage.setItem("bili-language", locale); } catch (e) {}
+            let saveInUrl = false;
+            try { localStorage.setItem("bili-language", locale); } catch (e) { saveInUrl = true; }
             // #2321: a ?lang= pin would silently re-force the old language on a
             // plain reload — drop it so the manual choice sticks.
-            if (/[?&]lang=[^&]*/i.test(location.search)) {
-                const qs = location.search.slice(1).replace(/(?:^|&)lang=[^&]*/i, "").replace(/^[?&]+|[?&]+$/g, "");
-                location.href = location.pathname + (qs ? "?" + qs : "") + location.hash;
+            const search = location.search || "";
+            if (saveInUrl || /[?&]lang=/i.test(search)) {
+                const params = search.slice(1).split("&").filter((p) => p && !/^lang=/i.test(p));
+                if (saveInUrl) params.push("lang=" + locale);
+                location.href = location.pathname + (params.length ? "?" + params.join("&") : "") + location.hash;
             } else {
                 location.reload();
             }

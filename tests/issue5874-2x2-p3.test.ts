@@ -19,7 +19,7 @@
  *       reanchor one cheap UPDATE (no reject).
  *   S*  the stage-0 store seam — M1 seed → M2 append → M1 echo round trip
  *       through SQLite.
- *   B*  HTTP e2e — R3 400 funnel, pure-continuation passthrough.
+ *   B*  HTTP e2e — R3 400 funnel, empty-input continuation with and without compatibility overrides.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -742,7 +742,26 @@ test("M3.2: the admin unlatch routes exist and are gated (501 in legacy mode, 40
     );
 });
 
-test("B3: a plugin chained round with EMPTY input is a pure continuation — the raw body passes through verbatim (no dev injection, id kept)", async () => {
+// #8469: после удаления B3 пустой ввод проходит обычную обработку Responses.
+test("B3: a plugin chained round with EMPTY input strips the id and injects only the developer prompt by default", async () => {
+    await withProxyT(
+        () => ({ status: 200, payload: sseDone() }),
+        async (url, bodies) => {
+            const reqBody = { model: "gpt-e2e", stream: true, previous_response_id: "resp_b3", input: [] };
+            const res = await fetch(url, { method: "POST", headers: PLUGIN_HEADERS, body: JSON.stringify(reqBody) });
+            assert.equal(res.status, 200);
+            await res.text();
+            assert.equal(bodies.length, 1);
+            const fwd = JSON.parse(bodies[0]!) as { input: { role: string; content: unknown }[] };
+            assert.ok(!("previous_response_id" in fwd));
+            assert.deepEqual(fwd.input.map((item) => item.role), ["developer"]);
+            assert.match(JSON.stringify(fwd.input[0]!.content), /Compression Philosophy/);
+        },
+        { env: { ACP_KEEP_RESPONSE_ID: "0", ACP_NO_COMPRESS_PROMPT: "" } },
+    );
+});
+
+test("B3: a plugin chained round with EMPTY input keeps the id and empty input with KEEP_RESPONSE_ID and NO_COMPRESS_PROMPT", async () => {
     await withProxyT(
         () => ({ status: 200, payload: sseDone() }),
         async (url, bodies) => {
@@ -754,9 +773,9 @@ test("B3: a plugin chained round with EMPTY input is a pure continuation — the
             const fwd = JSON.parse(bodies[0]!) as Record<string, unknown>;
             assert.equal(fwd.previous_response_id, "resp_b3", "the chain id is forwarded intact");
             assert.deepEqual(fwd.input, [], "the empty input passes through (NOT rebuilt, NOT dropped)");
-            assert.ok(!JSON.stringify(fwd).includes("You are bili"), "no developer-message injection on the pure continuation (the B3 blind-response fix)");
+            assert.ok(!JSON.stringify(fwd).includes("You are bili"), "no developer-message injection when the prompt is disabled");
         },
-        {},
+        { env: { ACP_KEEP_RESPONSE_ID: "1", ACP_NO_COMPRESS_PROMPT: "1" } },
     );
 });
 

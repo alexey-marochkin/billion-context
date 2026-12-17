@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Billion Context — DevOS",
+    "description": "切换到较小窗口前压缩历史。/acp 查看状态，/compact 200k 将目标设为 20 万令牌。摘要会消耗模型额度。请勿与原版同时安装。"
+  }
+}

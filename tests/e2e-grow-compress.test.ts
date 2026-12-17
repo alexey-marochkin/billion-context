@@ -76,13 +76,15 @@ function startMockChatRelay(state: RelayState): http.Server {
             const refIds = parseRefIds(body);
             state.sinceDemand++;
             const noShrinkAfterDemand = state.sinceDemand <= 2 && bytes >= state.lastDemandBytes * 0.9;
-            const shouldCompress = bytes > LIVE_BYTES_THRESHOLD && refIds.length >= 12 && !noShrinkAfterDemand;
+            // Размер запроса включает инструкции; для минимума в 1000 символов нужны две полные пары реплик.
+            const range = refIds.slice(2, -9);
+            const shouldCompress = bytes > LIVE_BYTES_THRESHOLD && range.length >= 4 && !noShrinkAfterDemand;
             if (shouldCompress) {
                 state.lastDemandBytes = bytes;
                 state.sinceDemand = 0;
                 state.compressCalls++;
-                const from = refIds[2]!;
-                const to = refIds[refIds.length - 10]!;
+                const from = range[0]!;
+                const to = range[range.length - 1]!;
                 res.write(
                     sseLine({
                         id: "g1",

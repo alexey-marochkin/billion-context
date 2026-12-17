@@ -175,7 +175,7 @@ for (const plugin of [false, true]) test(`memory tool rounds isolate state and m
         );
         for (let i = 0; i < 3; i++) {
             worker.push({ role: "assistant", content: `Memory analysis ${i}. ${"private worker tail. ".repeat(80)}` });
-            await r.turn(worker, { ...attribution(), "x-request-id": `request-${i}` });
+            await r.turn(worker, { ...attribution(), [plugin ? "user-agent" : "x-request-id"]: `request-${i}` });
         }
         assert.deepEqual({ state: parent.state, stats: parent.stats, lastMessages: parent.lastMessages, conflicts: parent.metadata.conflictEvents }, before);
         assert.deepEqual(prefixAffinity.peekChain(PARENT), chainBefore);

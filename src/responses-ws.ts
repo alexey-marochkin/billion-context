@@ -23,10 +23,8 @@ function closeCode(event: Event): number | "none" {
     return "code" in event && typeof event.code === "number" ? event.code : "none";
 }
 
-// #3342: the ONLY failure that may trigger the HTTP/SSE egress fallback is a
-// genuine WS-upgrade refusal in the handshake phase (before any generation
-// request is sent). An abort (client cancelled) or any other error propagates
-// instead — a generation that already started must never be replayed over HTTP.
+// #3342: обычный запрос допускает повтор только при отказе в WS-handshake.
+// Для служебного резюме отдельно разрешён разрыв до первого события.
 function isHandshakeRefusal(error: unknown): boolean {
     return error instanceof Error && error.message === "Responses WebSocket handshake failed";
 }
@@ -435,6 +433,10 @@ export class ResponsesWsUpstream {
         stamped[BILI_TUNNEL_HEADER] = "1";
         const headers = finalizeResponsesWsUpstreamHeaders(url, stamped);
         headers["content-type"] = "application/json";
+        if (options.summaryRequest) {
+            headers.accept = "text/event-stream";
+            if (headers["openai-beta"]?.startsWith("responses_websockets=")) headers["openai-beta"] = "responses=experimental";
+        }
         // The WS lane streams because the connection is inherently streaming;
         // plain HTTP has no such default, so force stream:true or the supplier
         // answers a single JSON body that the SSE-only sink would mislabel as an
@@ -655,6 +657,15 @@ export class ResponsesWsUpstream {
                 try { sendCreate(request); }
                 catch (error) { fail(error instanceof Error ? error : new Error("Responses WebSocket send failed"), "send-failed"); }
             }
+        }).catch((error: unknown) => {
+            // Служебное резюме не вызывает инструментов. Основную генерацию, отмену,
+            // отказ из-за размера и уже начатый поток повторять нельзя.
+            if (!options.summaryRequest || options.signal?.aborted || !this.forwardTransportFields ||
+                !(error instanceof ResponsesWsUpstreamError) || error.phase !== "await-first-event" ||
+                error.receivedEvents !== 0 || !["none", 1006, 1011].includes(error.closeCode)) throw error;
+            this.close("summary-http-fallback");
+            this.log("info", "summary egress mode=http reason=ws-before-first-event");
+            return this.egressHttp(url, options, body, egressTransportFields);
         });
     }
 }
@@ -955,7 +966,8 @@ export class ResponsesWsSession implements WsBridgeSession {
         this.active = res;
         // Install the WS-backed fetch as the request transport so the relay's
         // fetchWithTimeout lands here (lane routing, #3701).
-        void withFetchTransport((url, options) => this.transport.fetch(url, options), async () => {
+        const isSummary = handshakeHeaders["x-bili-plugin"] === "dsh" && handshakeHeaders["x-bili-plugin-purpose"] === "bili-summary";
+        void withFetchTransport((url, options) => this.transport.fetch(url, isSummary ? { ...options, summaryRequest: true } : options), async () => {
             try {
                 await this.context.dispatch(req, res);
                 if (res.response) {

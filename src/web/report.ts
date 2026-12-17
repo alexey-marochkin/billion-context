@@ -1,8 +1,7 @@
-import { MESSAGES } from "./i18n.js";
+import { resolveLocale, translate as tr, type Locale } from "./i18n.js";
 
 // Dependency-free, DOM-free builders so they run in both the proxy (/__bili/session-report)
 // and unit tests; title/label (user PII) masked by default, upstream host + metrics kept.
-type Locale = "zh-CN" | "en" | "ko";
 
 interface ReportOpts {
     /** Mask title/label (user PII). Defaults to true. */
@@ -64,13 +63,6 @@ interface SvgReport {
     h: number;
 }
 
-function tr(lang: string, key: string, args?: Record<string, string | number>): string {
-    const loc: Locale = lang === "en" || lang === "ko" ? lang : "zh-CN";
-    let s = MESSAGES[loc][key] ?? key;
-    if (args) for (const [k, v] of Object.entries(args)) s = s.split("{" + k + "}").join(String(v));
-    return s;
-}
-
 function escXml(s: unknown): string {
     return String(s == null ? "" : s)
         .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -88,9 +80,10 @@ interface Fmt {
     B: (n: unknown) => string;
     DT: (ms: number) => string;
     host: (u?: string) => string;
+    divergenceKinds: (st: NonNullable<ReturnType<typeof readLedger>["st"]>) => string[];
 }
 
-function makeFmt(lang: string): Fmt {
+function makeFmt(lang: Locale): Fmt {
     const none = tr(lang, "common.none");
     const W = (n: unknown): string => {
         if (n === null || n === undefined || isNaN(Number(n))) return none;
@@ -113,16 +106,25 @@ function makeFmt(lang: string): Fmt {
     const DT = (ms: number): string => {
         const d = new Date(ms || 0);
         const p = (v: number) => String(v).padStart(2, "0");
-        return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+        const day = lang === "ru" ? p(d.getDate()) + "." + p(d.getMonth() + 1) : p(d.getMonth() + 1) + "-" + p(d.getDate());
+        return day + " " + p(d.getHours()) + ":" + p(d.getMinutes());
     };
     const host = (u?: string): string => {
         if (!u) return "";
         try { return new URL(u).host; } catch { return u; }
     };
-    return { none, W, B, DT, host };
+    const divergenceKinds: Fmt["divergenceKinds"] = (st) => {
+        const kinds: string[] = [];
+        if (st.head) kinds.push(tr(lang, "det.stab_head") + ": " + st.head);
+        if (st.append) kinds.push(tr(lang, "det.stab_append") + ": " + st.append);
+        if (st.mid) kinds.push(tr(lang, "det.stab_mid") + ": " + st.mid);
+        if (st.unknownOffset) kinds.push(tr(lang, "det.stab_unknown") + ": " + st.unknownOffset);
+        return kinds;
+    };
+    return { none, W, B, DT, host, divergenceKinds };
 }
 
-function reportTitle(d: ReportData, mask: boolean, lang: string): string {
+function reportTitle(d: ReportData, mask: boolean, lang: Locale): string {
     const raw = d.title || d.label || "";
     if (!mask && raw) return raw;
     if (raw) return tr(lang, "det.report_masked");
@@ -146,99 +148,95 @@ function readLedger(d: ReportData) {
 
 export function buildSessionReportMd(d: ReportData, opts: ReportOpts = {}): string {
     const mask = opts.mask !== false;
-    const lang = opts.lang === "en" || opts.lang === "ko" ? opts.lang : "zh-CN";
+    const lang = resolveLocale(opts.lang) ?? "zh-CN";
     const t = (k: string, a?: Record<string, string | number>) => tr(lang, k, a);
     const f = makeFmt(lang);
     const { tot, seam, st, folds, lines, seamEvents, ctxBest, win, rec } = readLedger(d);
     const NL = String.fromCharCode(10);
     const L: string[] = [];
-    L.push("# billion-context session report");
+    L.push("# " + t("report.heading"));
     L.push("");
-    L.push("- generated: " + new Date().toISOString());
-    L.push("- masking: " + (mask ? "on (title/label redacted)" : "off"));
-    L.push("- session id: " + (d.id ?? ""));
+    L.push("- " + t("report.generated") + ": " + new Date().toISOString());
+    L.push("- " + t(mask ? "report.masked" : "report.unmasked"));
+    L.push("- " + t("report.session_id") + ": " + (d.id ?? ""));
     L.push("");
     L.push("## " + t("det.identity"));
     L.push("");
-    L.push("- title: " + reportTitle(d, mask, lang));
-    if (d.label && d.label !== d.id) L.push("- label: " + (mask ? t("det.report_masked") : truncStr(d.label, 80)));
-    L.push("- protocol: " + (d.protocol || f.none));
-    L.push("- upstream: " + (f.host(d.upstreamOrigin) || f.none));
-    L.push("- requests: " + (d.requests != null ? d.requests : f.none));
-    L.push("- context: " + f.W(ctxBest) + (win ? " / " + f.W(win) + " (" + (ctxBest / win * 100).toFixed(1) + "%)" : "") + (d.contextTokensSource === "estimate" ? " (estimate)" : ""));
-    if (Number(d.systemPromptTokens)) L.push("- system prompt: " + f.W(d.systemPromptTokens));
-    if (Array.isArray(d.blockDetails)) L.push("- blocks: " + d.blockDetails.filter((b) => b.active).length + " active / " + d.blockDetails.length + " total");
-    L.push("- compressions (folds): " + folds.length);
+    L.push("- " + t("common.title") + ": " + reportTitle(d, mask, lang));
+    if (d.label && d.label !== d.id) L.push("- " + t("common.label") + ": " + (mask ? t("det.report_masked") : truncStr(d.label, 80)));
+    L.push("- " + t("common.protocol") + ": " + (d.protocol || f.none));
+    L.push("- " + t("common.upstream") + ": " + (f.host(d.upstreamOrigin) || f.none));
+    L.push("- " + t("common.requests") + ": " + (d.requests != null ? d.requests : f.none));
+    L.push("- " + t("common.context") + ": " + f.W(ctxBest) + (win ? " / " + f.W(win) + " (" + (ctxBest / win * 100).toFixed(1) + "%)" : "") + (d.contextTokensSource === "estimate" ? " (" + t("common.ctx_est") + ")" : ""));
+    if (Number(d.systemPromptTokens)) L.push("- " + t("report.system") + ": " + f.W(d.systemPromptTokens));
+    if (Array.isArray(d.blockDetails)) L.push("- " + t("det.blocks_title") + ": " + t("det.blocks_count", { total: d.blockDetails.length, active: d.blockDetails.filter((b) => b.active).length }));
+    L.push("- " + t("ses.th_folds") + ": " + folds.length);
     L.push("");
     L.push("## " + t("det.usage"));
     L.push("");
-    L.push("| metric | value |");
+    L.push(t("report.metrics"));
     L.push("|---|---|");
-    L.push("| input tokens | " + f.W(Number(d.inputTokens) || 0) + " |");
-    L.push("| cached tokens | " + f.W(Number(d.cachedTokens) || 0) + " |");
-    L.push("| output tokens | " + f.W(Number(d.outputTokens) || 0) + " |");
-    L.push("| cache hit % | " + ((Number(d.inputTokens) > 0) ? ((Number(d.cachedTokens) || 0) / Number(d.inputTokens) * 100).toFixed(1) + "%" : f.none) + " |");
-    if ((Number(d.retrieveCalls) || 0) > 0) L.push("| retrieve calls | " + d.retrieveCalls + " (hits " + (Number(d.retrieveHits) || 0) + " / misses " + (Number(d.retrieveMisses) || 0) + ") |");
-    if ((Number(d.wholeBlockRestores) || 0) > 0 || (Number(d.rangeRestores) || 0) > 0) L.push("| decompress | " + (Number(d.wholeBlockRestores) || 0) + " whole-block (" + (Number(d.wholeBlockRestoresPreciseAvailable) || 0) + " cheaper precise path) · " + (Number(d.rangeRestores) || 0) + " range |");
+    L.push("| " + t("ov.input_tokens") + " | " + f.W(Number(d.inputTokens) || 0) + " |");
+    L.push("| " + t("ov.cached_tokens") + " | " + f.W(Number(d.cachedTokens) || 0) + " |");
+    L.push("| " + t("ov.output_tokens") + " | " + f.W(Number(d.outputTokens) || 0) + " |");
+    L.push("| " + t("det.hitrate") + " | " + ((Number(d.inputTokens) > 0) ? ((Number(d.cachedTokens) || 0) / Number(d.inputTokens) * 100).toFixed(1) + "%" : f.none) + " |");
+    if ((Number(d.retrieveCalls) || 0) > 0) L.push("| " + t("det.ccr") + " | " + t("det.ccr_detail", { calls: d.retrieveCalls || 0, hits: d.retrieveHits || 0, misses: d.retrieveMisses || 0 }) + " |");
+    if ((Number(d.wholeBlockRestores) || 0) > 0 || (Number(d.rangeRestores) || 0) > 0) L.push("| " + t("det.decompress") + " | " + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0, precise: d.wholeBlockRestoresPreciseAvailable || 0, ranges: d.rangeRestores || 0 }) + " |");
     L.push("");
     L.push("## " + t("det.trajectory"));
     L.push("");
     if (!lines.length) { L.push(t("det.trajectory_empty")); L.push(""); }
     else {
-        L.push("| # | input | cached | missed | hit % |");
+        L.push("| # | " + t("det.rpt_input") + " | " + t("det.rpt_cached") + " | " + t("det.rpt_missed") + " | " + t("det.rpt_hit") + " |");
         L.push("|---|---|---|---|---|");
         const cap = 500;
         lines.slice(0, cap).forEach((ln, i) => {
             const inp = Number(ln.input) || 0, cac = Number(ln.cached) || 0;
             L.push("| " + (i + 1) + " | " + f.W(inp) + " | " + f.W(cac) + " | " + f.W(inp - cac) + " | " + (inp > 0 ? (cac / inp * 100).toFixed(1) + "%" : "-") + " |");
         });
-        if (lines.length > cap) L.push("| … +" + (lines.length - cap) + " more | | | | |");
+        if (lines.length > cap) L.push("| " + t("report.more", { n: lines.length - cap }) + " | | | | |");
         L.push("");
     }
     L.push("## " + t("det.seam_events", { n: seamEvents.length }));
     L.push("");
     if (seamEvents.length) {
-        L.push("| # | time | hit % | input | divergence |");
+        L.push("| # | " + t("det.fold_time") + " | " + t("det.rpt_hit") + " | " + t("det.rpt_input") + " | " + t("report.offset") + " |");
         L.push("|---|---|---|---|---|");
         seamEvents.forEach((ev) => {
             L.push("| " + ev.seq + " | " + (ev.at ? f.DT(ev.at) : "-") + " | " + (typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : "-") + " | " + f.W(ev.input || 0) + " | " + f.B(ev.lcpBytes || 0) + " @m" + (ev.msgIndex != null ? ev.msgIndex : "?") + " |");
         });
         L.push("");
-        if (Number(seam!.missed) > 0) L.push("- attributed missed: " + f.W(seam!.missed) + (seam!.suspects ? " (suspects ×" + seam!.suspects + ")" : ""));
-        if (seam!.providerSide && Number(seam!.providerSide.missed) > 0) L.push("- provider-side: " + f.W(seam!.providerSide.missed));
-        if (seam!.rewinds && Number(seam!.rewinds.missed) > 0) L.push("- rewinds: " + f.W(seam!.rewinds.missed));
-        if (seam!.abortCorrelated) L.push("- abort-correlated: " + seam!.abortCorrelated);
+        if (Number(seam!.missed) > 0) L.push("- " + t("report.seam_misses") + ": " + f.W(seam!.missed) + (seam!.suspects ? " (×" + seam!.suspects + ")" : ""));
+        if (seam!.providerSide && Number(seam!.providerSide.missed) > 0) L.push("- " + t("det.attr_provider") + ": " + f.W(seam!.providerSide.missed));
+        if (seam!.rewinds && Number(seam!.rewinds.missed) > 0) L.push("- " + t("det.attr_rewind") + ": " + f.W(seam!.rewinds.missed));
+        if (seam!.abortCorrelated) L.push("- " + t("det.attr_abort") + ": " + seam!.abortCorrelated);
     } else L.push(t("common.empty"));
     L.push("");
     L.push("## " + t("det.stab_title"));
     L.push("");
     if (st && (Number(st.paired) || 0) > 0) {
-        L.push("- paired: " + st.paired + ", identical: " + (Number(st.equal) || 0) + ", diverged: " + (Number(st.diverged) || 0));
-        const kinds: string[] = [];
-        if (st.head) kinds.push("head " + st.head);
-        if (st.append) kinds.push("append " + st.append);
-        if (st.mid) kinds.push("mid " + st.mid);
-        if (st.unknownOffset) kinds.push("unknown " + st.unknownOffset);
-        if (kinds.length) L.push("- divergence kinds: " + kinds.join(", "));
+        L.push("- " + t("report.paired") + ": " + st.paired + " · " + t("report.identical") + ": " + (Number(st.equal) || 0) + " · " + t("report.diverged") + ": " + (Number(st.diverged) || 0));
+        const kinds = f.divergenceKinds(st);
+        if (kinds.length) L.push("- " + t("report.kinds") + ": " + kinds.join(", "));
     } else L.push(t("common.empty"));
     L.push("");
     L.push("## " + t("det.cache_econ"));
     L.push("");
     if (tot) {
-        L.push("| component | tokens |");
+        L.push(t("report.components"));
         L.push("|---|---|");
         L.push("| " + t("det.ce_new") + " | " + f.W(tot.newContent || 0) + " |");
         L.push("| " + t("det.ce_comp") + " | " + f.W(tot.compRepay || 0) + " |");
         L.push("| " + t("det.ce_ttl") + " | " + f.W(tot.ttlRepay || 0) + " |");
         L.push("| " + t("det.ce_residual") + " | " + f.W(tot.residual || 0) + " |");
         L.push("");
-        L.push("- balanced: " + (tot.balanced ? "yes" : "no"));
+        L.push("- " + t(tot.balanced ? "det.ce_balanced" : "det.ce_unbalanced"));
     } else L.push(t("common.empty"));
     if (folds.length) {
         L.push("");
-        L.push("### folds (" + folds.length + ")");
+        L.push("### " + t("ses.th_folds") + " (" + folds.length + ")");
         L.push("");
-        L.push("| # | time | S | σ | hit % | T |");
+        L.push("| # | " + t("det.fold_time") + " | S | σ | " + t("det.rpt_hit") + " | T |");
         L.push("|---|---|---|---|---|---|");
         folds.forEach((fd, i) => { L.push("| " + (fd.seq != null ? fd.seq : i + 1) + " | " + (fd.at ? f.DT(fd.at) : "-") + " | " + f.W(fd.S) + " | " + f.W(fd.sigma) + " | " + (fd.hPct == null ? "-" : fd.hPct.toFixed(1) + "%") + " | " + f.W(fd.T) + " |"); });
     }
@@ -267,14 +265,14 @@ export function buildSessionReportMd(d: ReportData, opts: ReportOpts = {}): stri
             const pct = ev.pct != null ? ev.pct.toFixed(1) + "%" : ev.kind === "n" && ev.paired === false ? t("det.rec_unfolded_short") : "-";
             L.push("| " + (i + 1) + " | " + (ev.at ? f.DT(ev.at) : "-") + " | " + kind + " | " + f.W(ev.pending || 0) + " | " + (ev.folded != null ? f.W(ev.folded) : "-") + " | " + pct + " |");
         });
-        if (evs.length > 30) { L.push("- " + t("det.rec_note_window", { n: 30 })); L.push("… +" + (evs.length - 30) + " earlier events"); }
+        if (evs.length > 30) { L.push("- " + t("det.rec_note_window", { n: 30 })); L.push(t("det.conflicts_more", { n: evs.length - 30 })); }
     }
     return L.join(NL);
 }
 
 export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): SvgReport {
     const mask = opts.mask !== false;
-    const lang = opts.lang === "en" || opts.lang === "ko" ? opts.lang : "zh-CN";
+    const lang = resolveLocale(opts.lang) ?? "zh-CN";
     const t = (k: string, a?: Record<string, string | number>) => tr(lang, k, a);
     const f = makeFmt(lang);
     const { tot, seam, st, folds, lines, seamEvents, ctxBest, win, rec } = readLedger(d);
@@ -328,19 +326,19 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
     const subBits = [d.protocol ?? "", f.host(d.upstreamOrigin)].filter(Boolean).join("   ·   ");
     txt(PAD, 57, subBits || f.none, { size: 12, color: MUT });
     txt(PAD, 78, t("det.identity") + ":  " + truncStr(reportTitle(d, mask, lang), 60), { size: 12 });
-    txt(W - PAD, 36, "generated " + new Date().toISOString().slice(0, 16).replace("T", " "), { size: 11, color: MUT, anchor: "end" });
+    txt(W - PAD, 36, t("report.generated") + " " + new Date().toISOString().slice(0, 16).replace("T", " "), { size: 11, color: MUT, anchor: "end" });
     if (mask) txt(W - PAD, 57, t("det.report_note"), { size: 11, color: AMB, anchor: "end" });
     y = 96;
     section(t("det.identity"));
     kv(t("common.title"), truncStr(reportTitle(d, mask, lang), 48));
-    if (d.label && d.label !== d.id) kv("label", truncStr(mask ? t("det.report_masked") : String(d.label), 48));
+    if (d.label && d.label !== d.id) kv(t("common.label"), truncStr(mask ? t("det.report_masked") : String(d.label), 48));
     kv(t("common.protocol"), d.protocol || f.none);
     kv(t("common.upstream"), f.host(d.upstreamOrigin) || f.none);
     kv(t("common.requests"), d.requests != null ? String(d.requests) : f.none, true);
-    kv(t("common.context"), f.W(ctxBest) + (win ? " / " + f.W(win) + " (" + (ctxBest / win * 100).toFixed(1) + "%)" : "") + (d.contextTokensSource === "estimate" ? " (est.)" : ""), true);
-    if (Number(d.systemPromptTokens)) kv("system prompt", f.W(d.systemPromptTokens), true);
-    if (Array.isArray(d.blockDetails)) kv("blocks", d.blockDetails.filter((b) => b.active).length + " active / " + d.blockDetails.length + " total", true);
-    kv("compressions", String(folds.length), true);
+    kv(t("common.context"), f.W(ctxBest) + (win ? " / " + f.W(win) + " (" + (ctxBest / win * 100).toFixed(1) + "%)" : "") + (d.contextTokensSource === "estimate" ? " (" + t("common.ctx_est") + ")" : ""), true);
+    if (Number(d.systemPromptTokens)) kv(t("report.system"), f.W(d.systemPromptTokens), true);
+    if (Array.isArray(d.blockDetails)) kv(t("det.blocks_title"), t("det.blocks_count", { total: d.blockDetails.length, active: d.blockDetails.filter((b) => b.active).length }), true);
+    kv(t("ses.th_folds"), String(folds.length), true);
     section(t("det.usage"));
     statRow([
         [t("ov.input_tokens"), f.W(Number(d.inputTokens) || 0)],
@@ -348,8 +346,8 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
         [t("ov.output_tokens"), f.W(Number(d.outputTokens) || 0)],
         [t("det.rpt_hit"), (Number(d.inputTokens) > 0) ? ((Number(d.cachedTokens) || 0) / Number(d.inputTokens) * 100).toFixed(1) + "%" : f.none, ACC]
     ]);
-    if ((Number(d.retrieveCalls) || 0) > 0) noteLine("retrieve " + d.retrieveCalls + " (hits " + (Number(d.retrieveHits) || 0) + " / misses " + (Number(d.retrieveMisses) || 0) + ")");
-    if ((Number(d.wholeBlockRestores) || 0) > 0 || (Number(d.rangeRestores) || 0) > 0) noteLine("decompress " + (Number(d.wholeBlockRestores) || 0) + " whole-block (" + (Number(d.wholeBlockRestoresPreciseAvailable) || 0) + " precise) · " + (Number(d.rangeRestores) || 0) + " range");
+    if ((Number(d.retrieveCalls) || 0) > 0) noteLine(t("det.ccr") + ": " + t("det.ccr_detail", { calls: d.retrieveCalls || 0, hits: d.retrieveHits || 0, misses: d.retrieveMisses || 0 }));
+    if ((Number(d.wholeBlockRestores) || 0) > 0 || (Number(d.rangeRestores) || 0) > 0) noteLine(t("det.decompress") + ": " + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0, precise: d.wholeBlockRestoresPreciseAvailable || 0, ranges: d.rangeRestores || 0 }));
     section(t("det.trajectory"));
     if (!lines.length) noteLine(t("det.trajectory_empty"));
     else {
@@ -388,33 +386,29 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
             const inp = Number(ln.input) || 0, cac = Number(ln.cached) || 0;
             tableRow([String(off + i + 1), f.W(inp), f.W(cac), f.W(inp - cac), inp > 0 ? (cac / inp * 100).toFixed(1) + "%" : "-"], [cols[0].w, cols[1].w, cols[2].w, cols[3].w, cols[4].w]);
         });
-        if (lines.length > 12) noteLine("… +" + (lines.length - 12) + " earlier calls (see .md)");
+        if (lines.length > 12) noteLine(t("report.more_md", { n: lines.length - 12 }));
     }
     section(t("det.seam_events", { n: seamEvents.length }));
     if (!seamEvents.length) noteLine(t("common.empty"));
     else {
-        const scols = [{ t: "#", w: 48 }, { t: t("det.fold_time"), w: 120 }, { t: t("det.rpt_hit"), w: 90 }, { t: t("det.rpt_input"), w: 110 }, { t: "divergence", w: W - PAD * 2 - 368 }];
+        const scols = [{ t: "#", w: 48 }, { t: t("det.fold_time"), w: 120 }, { t: t("det.rpt_hit"), w: 90 }, { t: t("det.rpt_input"), w: 110 }, { t: t("report.offset"), w: W - PAD * 2 - 368 }];
         tableHead(scols);
         seamEvents.slice(0, 10).forEach((ev) => {
             tableRow([String(ev.seq), ev.at ? f.DT(ev.at) : "-", typeof ev.hitPct === "number" ? ev.hitPct.toFixed(1) + "%" : "-", f.W(ev.input || 0), f.B(ev.lcpBytes || 0) + " @m" + (ev.msgIndex != null ? ev.msgIndex : "?")], [scols[0].w, scols[1].w, scols[2].w, scols[3].w, scols[4].w]);
         });
-        if (seamEvents.length > 10) noteLine("… +" + (seamEvents.length - 10) + " more (see .md)");
-        if (Number(seam!.missed) > 0) noteLine("attributed missed " + f.W(seam!.missed) + (seam!.suspects ? " (×" + seam!.suspects + ")" : ""), RED);
-        if (seam!.providerSide && Number(seam!.providerSide.missed) > 0) noteLine("provider-side " + f.W(seam!.providerSide.missed), AMB);
-        if (seam!.rewinds && Number(seam!.rewinds.missed) > 0) noteLine("rewinds " + f.W(seam!.rewinds.missed), MUT);
+        if (seamEvents.length > 10) noteLine(t("report.more_md", { n: seamEvents.length - 10 }));
+        if (Number(seam!.missed) > 0) noteLine(t("report.seam_misses") + ": " + f.W(seam!.missed) + (seam!.suspects ? " (×" + seam!.suspects + ")" : ""), RED);
+        if (seam!.providerSide && Number(seam!.providerSide.missed) > 0) noteLine(t("det.attr_provider") + ": " + f.W(seam!.providerSide.missed), AMB);
+        if (seam!.rewinds && Number(seam!.rewinds.missed) > 0) noteLine(t("det.attr_rewind") + ": " + f.W(seam!.rewinds.missed), MUT);
     }
     section(t("det.stab_title"));
     if (st && (Number(st.paired) || 0) > 0) {
         statRow([
-            ["paired", String(st.paired)],
-            ["identical", String(Number(st.equal) || 0)],
-            ["diverged", String(Number(st.diverged) || 0), (Number(st.mid) > 0) ? RED : INK]
+            [t("report.paired"), String(st.paired)],
+            [t("report.identical"), String(Number(st.equal) || 0)],
+            [t("report.diverged"), String(Number(st.diverged) || 0), (Number(st.mid) > 0) ? RED : INK]
         ]);
-        const kk: string[] = [];
-        if (st.head) kk.push("head " + st.head);
-        if (st.append) kk.push("append " + st.append);
-        if (st.mid) kk.push("mid " + st.mid);
-        if (st.unknownOffset) kk.push("unknown " + st.unknownOffset);
+        const kk = f.divergenceKinds(st);
         if (kk.length) noteLine(kk.join("  ·  "));
     } else noteLine(t("common.empty"));
     section(t("det.cache_econ"));
@@ -431,7 +425,7 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
             folds.slice(-15).forEach((fd, i) => {
                 tableRow([String(fd.seq != null ? fd.seq : i + 1), fd.at ? f.DT(fd.at) : "-", f.W(fd.S), f.W(fd.sigma), fd.hPct == null ? "-" : fd.hPct.toFixed(1) + "%", f.W(fd.T)], [fcols[0].w, fcols[1].w, fcols[2].w, fcols[3].w, fcols[4].w, fcols[5].w]);
             });
-            if (folds.length > 15) noteLine("… +" + (folds.length - 15) + " earlier folds (see .md)");
+            if (folds.length > 15) noteLine(t("report.more_md", { n: folds.length - 15 }));
         }
     } else noteLine(t("common.empty"));
     if (rec) {
@@ -619,7 +613,7 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
             const kind = ev.kind === "n" ? t("det.rec_kind_nudge") + (ev.tier != null ? " T" + ev.tier : "") : ev.mode === "a" ? t("det.rec_kind_active") : t("det.rec_kind_nf");
             tableRow([String(i + 1), ev.at ? f.DT(ev.at) : "-", kind, f.W(ev.pending || 0), ev.folded != null ? f.W(ev.folded) : "-", ev.pct != null ? ev.pct.toFixed(1) + "%" : ev.kind === "n" && ev.paired === false ? t("det.rec_unfolded_short") : "-"], [rcols[0].w, rcols[1].w, rcols[2].w, rcols[3].w, rcols[4].w, rcols[5].w]);
         });
-        if ((rec.events || []).length > 10) { noteLine(t("det.rec_note_window", { n: 10 })); noteLine("… +" + ((rec.events || []).length - 10) + " earlier events (see .md)"); }
+        if ((rec.events || []).length > 10) { noteLine(t("det.rec_note_window", { n: 10 })); noteLine(t("report.more_md", { n: (rec.events || []).length - 10 })); }
     }
     y += 24;
     const H = Math.ceil(y);

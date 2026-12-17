@@ -783,6 +783,11 @@ export function parseArgs(argv: string[]): Parsed {
 
 export async function main(): Promise<void> {
     const { command, client, clientArgs, mitmDomains, overrides, updateVersion, updateForce, pinDuration, pinClear, installRef, installDuration, installStatusCmd, installForce, exportSelector, exportOutput, exportFull, exportJsonl, registerConversationId, pluginAction, pluginAgent, pluginWithMcp, pluginSpec, pluginForce, pluginHome, acpCacheDir, acpCacheLog, acpCacheNoLog, acpCacheSession, sessionsSub, sessionsTarget, sessionsNoVacuum, sessionsApply, sessionsRestoreTarget, storageDays, storageVacuum, storageDryRun, storageSub, storageKeep, storageFrom, jsonOutput, doctorJson, doctorFix, packAction, packSpec, packProject, packForce } = parseArgs(process.argv.slice(2));
+    // Пакет DevOS устанавливает и обновляет только менеджер DSH.
+    const managedByDsh = PACKAGE_NAME === "@devos-dsh/billion-context";
+    if (managedByDsh && command !== "start" && command !== "version") {
+        throw new Error("Управляйте @devos-dsh/billion-context через менеджер плагинов DSH.");
+    }
     // -c/--config fail-fast: a bare NAME that resolves to a missing
     // <configDir>/NAME.json names the typo + the available siblings instead of
     // silently starting on an empty config (see paths.ts for path behavior).
@@ -1197,6 +1202,12 @@ export async function main(): Promise<void> {
     // than a bare error. No-op if it already exists.
     ensureConfigTemplate();
     const opts = loadOptions();
+    if (managedByDsh) {
+        opts.autoUpdate = false;
+        opts.advisoryCheck = false;
+        opts.releaseNotesCheck = false;
+        opts.autoRestartOnUpdate = false;
+    }
     // #2833: SQLite engine self-bootstrap — bounded (60s budget, #3338) and fail-safe; only
     // fetches when unified storage is requested AND no builtin/host engine
     // exists, so the common case costs nothing. Must complete before the first
@@ -1266,7 +1277,7 @@ export async function main(): Promise<void> {
     if (opts.autoUpdate) {
         startAutoUpdate(updateOpts);
     }
-    registerUpdateActions(updateOpts);
+    if (!managedByDsh) registerUpdateActions(updateOpts);
     // #1481: the advisory watcher runs independently of autoUpdate — its whole
     // point is to reach installs whose auto-update is off.
     if (opts.advisoryCheck) {

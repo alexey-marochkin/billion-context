@@ -203,14 +203,33 @@ function upstreamBody(h: Harness, index: number): Record<string, unknown> {
 
 test("#7574 a deferred big body is always decoded back before it is forwarded", async () => {
     const savedEnv = process.env[ENV];
+    const savedEgress = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     const roots: string[] = [];
     const lines: string[] = [];
     setLogCapture((_level, msg) => {
         lines.push(msg);
     });
     try {
-        // ---------- proxy 1: watermark rollout ON ----------
         process.env[ENV] = "1";
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+        const strict0 = makeHarness("strict");
+        roots.push(strict0.root);
+        const strict = await bringUp(strict0);
+        try {
+            const rejected = await send(strict.origin, strict.upstreamUrl, "dfr-strict", {
+                model: MODEL, stream: false, messages: bigHistory(6),
+            }, { "x-bili-plugin": "dsh", "x-bili-pf-count": "4" });
+            assert.equal(rejected.status, 400);
+            assert.match(rejected.body, /Non-protocol header\(s\) rejected: x-bili-pf-count/);
+            assert.equal(strict0.captured.length, 0);
+        } finally {
+            strict0.store.cancelAll();
+            await closeServers([strict.proxy, strict0.upstream], "dfr strict");
+        }
+
+        // Заголовки x-bili-pf-* плагинов относятся к старому протоколу без egress.
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+        // ---------- proxy 1: watermark rollout ON ----------
         const on0 = makeHarness("on");
         roots.push(on0.root);
         const on = await bringUp(on0);
@@ -380,6 +399,8 @@ test("#7574 a deferred big body is always decoded back before it is forwarded", 
             await closeServers([off.proxy, off0.upstream], "dfr rollout-off");
         }
     } finally {
+        if (savedEgress === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedEgress;
         setLogCapture(null);
         if (savedEnv === undefined) delete process.env[ENV];
         else process.env[ENV] = savedEnv;
