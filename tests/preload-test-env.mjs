@@ -33,13 +33,27 @@ process.env.XDG_DATA_HOME = path.join(root, "data");
 process.env.XDG_STATE_HOME = path.join(root, "state");
 process.env.XDG_CACHE_HOME = path.join(root, "cache");
 process.env.XDG_CONFIG_HOME = path.join(root, "config");
+process.env.DSH_HOME = path.join(root, "dsh");
+process.env.PI_CODING_AGENT_DIR = path.join(root, "pi");
+process.env.HERMES_HOME = path.join(root, "hermes");
+process.env.CODEX_HOME = path.join(root, "codex");
+process.env.CODEBUDDY_CONFIG_DIR = path.join(root, "codebuddy");
+process.env.KIMI_HOME = path.join(root, "kimi");
+process.env.QODER_HOME = path.join(root, "qoder");
+process.env.TRAE_HOME = path.join(root, "trae");
+process.env.ZCODE_HOME = path.join(root, "zcode");
+process.env.GOOSE_CONFIG_DIR = path.join(root, "goose-config");
+process.env.GOOSE_DATA_DIR = path.join(root, "goose-data");
 // Materialize every advertised dir (#5121 CI red): an explicit BILI_SESSIONS_DIR
 // pointing at a MISSING dir is not the pristine default layout — #2180/#1937
 // deliberately keep that loud (walkSessionFiles top-level ENOENT propagates,
 // /__bili/overview 500s instead of resolving to an empty index), so the harness
 // must point at dirs that exist. An existing EMPTY dir is the normal
 // "no sessions yet" state the read paths already handle.
-for (const name of ["sessions", "data", "state", "cache", "config"]) mkdirSync(path.join(root, name), { recursive: true });
+for (const name of [
+    "sessions", "data", "state", "cache", "config",
+    "dsh", "pi", "hermes", "codex", "codebuddy", "kimi", "qoder", "trae", "zcode", "goose-config", "goose-data",
+]) mkdirSync(path.join(root, name), { recursive: true });
 // #4313 default-on follow-up: the PRODUCTION default for message-timestamp
 // display is now ON (src/config.ts resolveMessageTimestamps), so an unpinned
 // ambient would flip every byte-comparing baseline in the suite into

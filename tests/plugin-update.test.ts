@@ -36,6 +36,10 @@ test("pluginUpdate: global check runs once when injected", async () => {
 
 test("pluginUpdate: pi lane reports its owner by entry form", async () => {
     const { home, cleanup } = scratchHome();
+    const prevPiDir = process.env.PI_CODING_AGENT_DIR;
+    const prevPiHome = process.env.PI_HOME;
+    // Очищаем PI_CODING_AGENT_DIR из preload-test-env.mjs, чтобы сработал PI_HOME.
+    delete process.env.PI_CODING_AGENT_DIR;
     process.env.PI_HOME = path.join(home, "agent");
     try {
         // no settings file → not installed
@@ -51,7 +55,10 @@ test("pluginUpdate: pi lane reports its owner by entry form", async () => {
         assert.match(lines[0], /pi update/);
         assert.match(lines[0], /#991/);
     } finally {
-        delete process.env.PI_HOME;
+        if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = prevPiDir;
+        if (prevPiHome === undefined) delete process.env.PI_HOME;
+        else process.env.PI_HOME = prevPiHome;
         cleanup();
     }
 });

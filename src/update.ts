@@ -40,6 +40,11 @@ import type { FetchOptions } from "./fetch-util.js";
 import { updateRegistryBase as knobUpdateRegistryBase, updateCheckIntervalMs as knobUpdateCheckIntervalMs, updatePolicyUrl as knobUpdatePolicyUrl, updateStaggerMinDelayMs as knobUpdateStaggerMinDelayMs, updateStaggerMaxDelayMs as knobUpdateStaggerMaxDelayMs } from "./knobs.js";
 import { POLICY_URL_DEFAULT, ensureStaggerDraw, loadUpdatePolicy, resolveStaggerWindow, resolveUpgradeCandidate, setPlannedUpgrade, staggerKey } from "./update-policy.js";
 import { clearPin, formatPinUntil, resolvePinState } from "./update-pin.js";
+import { PACKAGE_NAME } from "./version.js";
+
+// Проверяет, управляется ли пакет исключительно менеджером плагинов DSH (сборка DevOS).
+const isDevosManaged = (pkgName?: string): boolean =>
+    PACKAGE_NAME === "@devos-dsh/billion-context" || pkgName === "@devos-dsh/billion-context";
 
 // BILI_UPDATE_REGISTRY overrides the registry base URL (full URL, e.g. a
 // loopback verdaccio in the hermetic e2e suite, #1153). Unset = production
@@ -1198,6 +1203,7 @@ const PI_LANE_HINT = `run \`pi update --extension ${PI_NPM_SPEC}\` from a shell 
  *  clean run clears the key. Every driver site goes through here so streaks
  *  stay consistent no matter which instance triggers the refresh. */
 async function runProfileBundlesRefresh(targetVersion: string, log: Logger, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+    if (isDevosManaged()) return;
     const key = ownerLaneKey("dsh-profile", targetVersion);
     if (await backoffInCooldown(key)) return;
     const res = await refreshDshProfileBundles(targetVersion, log, env);
@@ -1269,6 +1275,7 @@ export async function refreshDshDesktopCopy(
     env: NodeJS.ProcessEnv = process.env,
     resolveProxy?: (url: string) => string | undefined,
 ): Promise<void> {
+    if (isDevosManaged()) return;
     const flat = path.join(resolveDshHome(env), "profiles", DSH_DESKTOP_PROFILE, "node_modules", DSH_PACKAGE);
     const bkey = ownerLaneKey("dsh-desktop", targetVersion);
     let diskVersion: string | undefined;
@@ -1560,6 +1567,7 @@ export interface UpdateCheckOutcome {
  *  only the pacing gates (throttle window, install-failure backoff) are
  *  skipped. Never throws. */
 export async function checkForUpdate(opts: UpdateOptions, force = false, checkOnly = false): Promise<UpdateCheckOutcome | undefined> {
+    if (isDevosManaged(opts.packageName)) return undefined;
     if (!opts.autoUpdate && !force && !checkOnly) return;
     if (inFlight) return;
     inFlight = true;
@@ -2341,6 +2349,9 @@ export async function forceInstallVersion(
      *  misconfigured advisory and the no-op guard stands. */
         allowSameVersion?: boolean },
 ): Promise<{ ok: boolean; error?: string }> {
+    if (isDevosManaged(opts.packageName)) {
+        return { ok: false, error: "Управляйте @devos-dsh/billion-context через менеджер плагинов DSH." };
+    }
     if (!installDir) {
         const error = "cannot locate the install directory";
         warnAdvisoryOnce(advisoryId, `[update] advisory ${advisoryId}: ${error}`);
@@ -2407,6 +2418,7 @@ export async function forceInstallVersion(
 }
 
 export function startAutoUpdate(opts: UpdateOptions): void {
+    if (isDevosManaged(opts.packageName)) return;
     // First check after a short delay (don't block startup / don't race the
     // listening socket).
     loggerLog("info", `[update] auto-update enabled (checking every ${CHECK_INTERVAL_MS / 1000 | 0}s)`);
