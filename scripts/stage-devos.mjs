@@ -24,7 +24,7 @@ const manifest = {
         './dsh-compaction-gate/locale/*.json': './gate/*.json', './dsh-compaction-gate/icon': './icon.svg',
         './dsh.bundle.patch.yml': './dsh.bundle.patch.yml',
     },
-    dsh: source.dsh, engines: { ...source.engines, dsh: '>=0.2.2-rc.5 <0.3.0-0' },
+    dsh: source.dsh, engines: { ...source.engines, dsh: '>=0.2.2-rc.5 <0.4.0-0' },
     dependencies: source.dependencies, optionalDependencies: source.optionalDependencies,
     files: ['dist', 'dsh.bundle.patch.yml', 'locale', 'gate', 'icon.svg', 'LICENSE', 'README.md'],
     publishConfig: source.publishConfig,
@@ -45,6 +45,17 @@ const patch = (await readFile(resolve(root, 'dsh.bundle.patch.yml'), 'utf8')).re
 const scoped = replaceOnce(replaceOnce(patch, 'name: billion-context\n', `name: '${name}'\n`),
     'name: billion-context/dsh-compaction-gate', `name: '${name}/dsh-compaction-gate'`);
 await writeFile(resolve(out, 'dsh.bundle.patch.yml'), scoped);
+assert(!scoped.includes('name: billion-context'), 'В dsh.bundle.patch.yml осталась unscoped-ссылка name: billion-context');
+for (const preset of ['preset-standard', 'preset-ptc', 'preset-minimal', 'preset-cordis']) {
+    assert(
+        scoped.includes(`- id: ${preset}\n  inject: [biliBasicCompactionPolicy]`),
+        `В dsh.bundle.patch.yml отсутствует inject: [biliBasicCompactionPolicy] для ${preset}`,
+    );
+}
+assert(scoped.includes('retryableCodes:'), 'В dsh.bundle.patch.yml отсутствует retryableCodes');
+for (const code of ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'MALFORMED_RESPONSE']) {
+    assert(scoped.includes(code), `В dsh.bundle.patch.yml отсутствует код ${code}`);
+}
 const client = resolve(out, manifest.exports['./client']);
 const code = await readFile(client, 'utf8');
 const browser = replaceOnce(replaceOnce(code, 'id: "billion-context"', `id: "${name}"`),

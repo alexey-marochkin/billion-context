@@ -16,6 +16,7 @@ import { promisify } from "node:util";
 import { resolveDshHome } from "./client-config.js";
 import { cacheDir } from "./paths.js";
 import { winCmdUnsafeToken, winCmdRefusalError } from "./win-cmd.js";
+import { PACKAGE_NAME } from "./version.js";
 
 export const DSH_PACKAGE = "billion-context";
 // The profile owned by dsh's own desktop app. Its billion-context copy is
@@ -666,6 +667,10 @@ export async function refreshDshProfileBundles(
     log: (level: "info" | "warn", msg: string) => void,
     env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ refreshed: number; failed: number }> {
+    // Сборка DevOS обновляется только через менеджер плагинов DSH.
+    if (PACKAGE_NAME === "@devos-dsh/billion-context") {
+        return { refreshed: 0, failed: 0 };
+    }
     let dirs: string[];
     try {
         dirs = dshProfileDirs(env);

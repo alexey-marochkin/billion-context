@@ -174,7 +174,12 @@ test("installViaTarball: refuses a pnpm-store install dir and leaves it untouche
 
 test("installViaTarball: refuses a pi-owned install dir", { timeout: 30_000 }, async () => {
     const fx = makeFixture(path.join(".pi", "agent", "node_modules", "billion-context"));
+    const prevCache = process.env.XDG_CACHE_HOME;
+    const prevPiDir = process.env.PI_CODING_AGENT_DIR;
+    const prevPiHome = process.env.PI_HOME;
     process.env.XDG_CACHE_HOME = fx.cacheDir;
+    // Очищаем PI_CODING_AGENT_DIR из preload-test-env.mjs, чтобы сработал PI_HOME.
+    delete process.env.PI_CODING_AGENT_DIR;
     process.env.PI_HOME = path.join(fx.root, ".pi", "agent");
     try {
         const { tgz, integrity } = makeTarball(fx.root, "2.0.0");
@@ -183,8 +188,12 @@ test("installViaTarball: refuses a pi-owned install dir", { timeout: 30_000 }, a
         assert.match(r.error ?? "", /pi/);
         assert.equal(JSON.parse(readFileSync(path.join(fx.installDir, "package.json"), "utf-8")).version, "1.2.3", "pi copy untouched");
     } finally {
-        delete process.env.XDG_CACHE_HOME;
-        delete process.env.PI_HOME;
+        if (prevCache === undefined) delete process.env.XDG_CACHE_HOME;
+        else process.env.XDG_CACHE_HOME = prevCache;
+        if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = prevPiDir;
+        if (prevPiHome === undefined) delete process.env.PI_HOME;
+        else process.env.PI_HOME = prevPiHome;
         fx.cleanup();
     }
 });
