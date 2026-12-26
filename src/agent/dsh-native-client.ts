@@ -151,7 +151,13 @@ const CTX_STATUS_PATH = "/__bili/plugin/status?conversationId=dsh&fallback=lates
 const ctxStatusPathFor = (hostSessionId: string | undefined): string =>
     hostSessionId === undefined
         ? CTX_STATUS_PATH
-        : `/__bili/plugin/status?conversationId=${encodeURIComponent(hostSessionId)}&fallback=latest`;
+        : `/__bili/plugin/status?conversationId=${encodeURIComponent(hostSessionId)}${hostSessionId.includes(":dsh-cp:") ? "" : "&fallback=latest"}`;
+
+// Одна вкладка DSH переживает несколько поколений прокси. Никогда не берём ключ соседнего чата.
+function currentConversation(sid: string, value: unknown): string {
+    const prefix = `${sid}:dsh-cp:`;
+    return typeof value === "string" && value.startsWith(prefix) && /^[a-zA-Z0-9_-]{1,128}$/.test(value.slice(prefix.length)) ? value : sid;
+}
 const CTX_POLL_MS = 10000;
 // #4254: frame-level upstream-unavailable pill (shell.overlay) — same slow cadence
 // as the per-session Context tab. A dead circuit retries on its own ~60s probe, so
@@ -441,20 +447,22 @@ function usageRows(seat: UsageElement): readonly UsageElement[] {
 async function readUsageContext(sessionId: string, signal?: AbortSignal): Promise<string | undefined> {
     if (usageBrowser() === undefined) return undefined;
     let origin = "";
+    let key = sessionId;
     try {
-        const res = await fetch(ORIGIN_PATH, { signal });
+        const res = await fetch(ORIGIN_PATH, { signal, headers: { "x-bili-session-id": sessionId } });
         if (res.ok) {
-            const data = await res.json() as { relay?: boolean; origin?: string | null };
+            const data = await res.json() as { relay?: boolean; origin?: string | null; conversationId?: unknown };
+            key = currentConversation(sessionId, data.conversationId);
             origin = data.relay === true ? "" : (typeof data.origin === "string" ? data.origin : "");
         }
     } catch {
         return undefined;
     }
     try {
-        const res = await fetch(`${origin}/__bili/plugin/status?conversationId=${encodeURIComponent(sessionId)}`, { signal });
+        const res = await fetch(`${origin}/__bili/plugin/status?conversationId=${encodeURIComponent(key)}`, { signal });
         if (!res.ok) return undefined;
         const data = await res.json() as { conversationId?: string; viaFallback?: boolean; contextTokens?: number; contextLimit?: number };
-        if (data.conversationId !== sessionId || data.viaFallback === true) return undefined;
+        if (data.conversationId !== key || data.viaFallback === true) return undefined;
         const tokens = data.contextTokens;
         if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return undefined;
         const limit = data.contextLimit;
@@ -1036,8 +1044,9 @@ function probeForms(): string[] {
  *  a fresh theme pin — mid-session theme toggles land within one slow phase.
  *  No extra timers are scheduled here (the test pins in tests/dsh-settings-ui
  *  count every delay on this queue). */
-function probeOrigin(onOrigin: (origin: string) => void, onTheme?: (theme: "light" | "dark") => void, onTick?: (origin: string) => void): () => void {
+function probeOrigin(onOrigin: (origin: string, key?: string) => void, onTheme?: (theme: "light" | "dark") => void, onTick?: (origin: string) => void, sid?: string): () => void {
     if (typeof fetch !== "function") return () => {};
+    const controller = new AbortController();
     let cancelled = false;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1048,16 +1057,16 @@ function probeOrigin(onOrigin: (origin: string) => void, onTheme?: (theme: "ligh
         let sawOk = false;
         for (const form of probeForms()) {
             try {
-                const res = await fetch(form);
+                const res = await fetch(form, { signal: controller.signal, headers: sid ? { "x-bili-session-id": sid } : undefined });
                 if (!res.ok) continue;
                 sawOk = true;
-                const data = (await res.json()) as { origin?: unknown; relay?: unknown };
+                const data = (await res.json()) as { origin?: unknown; relay?: unknown; conversationId?: unknown };
                 let bind: string | undefined;
                 if (data.relay === true) bind = relayBaseOf(res);
                 else if (typeof data.origin === "string" && data.origin.length > 0) bind = data.origin;
                 if (bind !== undefined && !cancelled) {
                     winningProbeForm = form;
-                    onOrigin(bind);
+                    onOrigin(bind, sid && currentConversation(sid, data.conversationId));
                     settled = true;
                     // #3100: every resolution is also an embed-probe retry slot —
                     // a snapshot-only origin (older hosts without the route)
@@ -1084,6 +1093,7 @@ function probeOrigin(onOrigin: (origin: string) => void, onTheme?: (theme: "ligh
     void poll();
     return () => {
         cancelled = true;
+        controller.abort();
         if (timer !== undefined) clearTimeout(timer);
     };
 }
@@ -1141,7 +1151,9 @@ export function apply(ctx: ClientContext): void {
             props !== undefined && typeof props.sessionId === "string" && props.sessionId.length > 0
                 ? props.sessionId
                 : undefined;
-        const statusPath = ctxStatusPathFor(hostSessionId);
+        const [liveKey, setLiveKey] = useState<string | undefined>(undefined);
+        const conversationId = hostSessionId && currentConversation(hostSessionId, liveKey);
+        const statusPath = ctxStatusPathFor(conversationId);
         const [origin, setOrigin] = useState<string | undefined>(readOrigin());
         // #2559: pin the frame palette to the host ground, same discipline as
         // the settings panel (sampled synchronously for first paint).
@@ -1166,15 +1178,19 @@ export function apply(ctx: ClientContext): void {
         // #3100: every resolution probes the new origin's embed route in
         // flight, and every poll tick re-drives pending origins (snapshot-only
         // hosts never resolve through onOrigin again after mount).
-        useEffect(() => probeOrigin((o) => { setOrigin(o); probeEmbedRoute(o, setEmbed); }, setTheme, (o) => probeEmbedRoute(o, setEmbed)), []);
+        useEffect(() => probeOrigin((o, key) => { setOrigin(o); setLiveKey(key); probeEmbedRoute(o, setEmbed); }, setTheme,
+            (o) => probeEmbedRoute(o, setEmbed), hostSessionId), [hostSessionId]);
         useEffect(() => {
             if (origin !== undefined) probeEmbedRoute(origin, setEmbed);
         }, [origin]);
         useEffect(() => {
             if (origin === undefined) return;
-            let cancelled = false;
+            const controller = new AbortController();
+            let running = false;
             const load = (): void => {
-                void fetch(`${origin}${statusPath}`)
+                if (running) return;
+                running = true;
+                void fetch(`${origin}${statusPath}`, { signal: controller.signal })
                     .then((res) => {
                         // #3693: a non-ok answer carries no contract body —
                         // surface its status code instead of parsing it blind.
@@ -1182,7 +1198,7 @@ export function apply(ctx: ClientContext): void {
                         return res.json() as Promise<unknown>;
                     })
                     .then((raw) => {
-                        if (cancelled) return;
+                        if (controller.signal.aborted) return;
                         const parsed = parseCtxStatus(raw);
                         setStatus(parsed);
                         setFetchFailed(parsed === undefined);
@@ -1190,17 +1206,18 @@ export function apply(ctx: ClientContext): void {
                         setSessionId(parsed !== undefined && parsed.sessionId !== null ? parsed.sessionId : null);
                     })
                     .catch((err: unknown) => {
-                        if (!cancelled) {
+                        if (!controller.signal.aborted) {
                             setStatus(undefined);
+                            setSessionId(null);
                             setFetchFailed(true);
                             setStatusError(describeProbeError(err, `${origin}${statusPath}`));
                         }
-                    });
+                    }).finally(() => { running = false; });
             };
             load();
             const timer: ReturnType<typeof setInterval> = setInterval(load, CTX_POLL_MS);
             return () => {
-                cancelled = true;
+                controller.abort();
                 clearInterval(timer);
             };
         }, [origin, reloadTick, statusPath]);
@@ -1219,11 +1236,8 @@ export function apply(ctx: ClientContext): void {
         // the not-yet hint instead of framing someone else's session page.
         // Exact hits are trusted unconditionally; legacy responses (field
         // absent) behave exactly as before.
-        const sessionOurs =
-            hostSessionId === undefined ||
-            status === undefined ||
-            status.viaFallback !== true ||
-            status.conversationId === hostSessionId;
+        const sessionOurs = conversationId === undefined || status?.conversationId === conversationId ||
+            (status?.conversationId === null && !status.viaFallback && !conversationId.includes(":dsh-cp:"));
         // #4281: framed ⇒ fill the whole conversation view (full-height
         // column, no outer padding, borderless frame on flex:1, slim top
         // action row); every hint state keeps its own breathing room.
@@ -1710,7 +1724,7 @@ export function apply(ctx: ClientContext): void {
         useEffect(() => {
             if (enabled && sessionId !== undefined) {
                 const ctrl = new AbortController();
-                void readUsageContext(sessionId, ctrl.signal).then((v) => { setUsage(v); }, () => { setUsage(undefined); });
+                void readUsageContext(sessionId, ctrl.signal).then(v => { if (!ctrl.signal.aborted) setUsage(v); });
                 return () => ctrl.abort();
             }
             setUsage(undefined);

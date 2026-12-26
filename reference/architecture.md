@@ -255,12 +255,13 @@ billion-context/
 │   │   ├── pi-native.ts          #   pi native bootstrap gate
 │   │   ├── omp.ts                #   omp plugin = createBiliPlugin("omp") re-export of pi factory
 │   │   ├── omp-native.ts         #   omp native bootstrap gate
-│   │   ├── dsh-native.ts         #   dsh native bootstrap gate (+ persona fingerprint, #1916)
+│   │   ├── dsh-native.ts         #   dsh native bootstrap gate (+ persona fingerprint, #1916), scoped summary stream and manual proxy /compact
+│   │   ├── dsh-handoff.ts        #   DevOS: destination budget, balanced DSH checkpoint, request retention, generation key and bounded overflow recovery
 │   │   ├── dsh-acp.ts            #   dsh /acp command panel
 │   │   ├── dsh-native-client.ts  #   Poll host live-origin route until armed (#1809)
 │   │   ├── client-build-note.ts  #   Soft note when the in-process client build is newer than tested (#4545)
 │   │   ├── conversation-recall.ts #   Fallback identity when host attribution context is missing (#4082)
-│   │   ├── dsh-compaction-disable.ts #   Load-time overlay standing dsh basic compaction down (#3354)
+│   │   ├── dsh-compaction-disable.ts #   Load-time overlay (#3354): suppress stock triggers, keep compactRegion available for DevOS handoff
 │   │   ├── dsh-compaction-gate.ts #   Always-on compaction gate entry, independent of bili-native (#3662)
 │   │   ├── dsh-session-gate.ts   #   Per-session million-context enablement gate (dsh host lane consult + /bili/session-gate)
 │   │   ├── envelope-attach.ts    #   Envelope attach SDK (discussions/7978; #8994): the shared 4-lane wire-side attach — egress gate mirror, wire detect, per-wire vendor key, [anchor+delta] conversation truncation, id-channel drop, loud bail; pi/dsh host seams import it, never reimplement

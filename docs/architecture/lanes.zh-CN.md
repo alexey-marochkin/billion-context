@@ -17,6 +17,12 @@
 
 ## 工作机制
 
+**DevOS 交接（DSH `0.3.0-rc.5`）。** 对开启 bili 的会话，`src/agent/dsh-handoff.ts` 在 `agent/pre-step` 阶段、记录新请求头前检查目标窗口。计量依据是 DSH 当前历史和待发输入，而不是可能过期的 HTTP 快照。为回复和安全余量留出空间；冷切入 `antigravity-acp` 还要考虑字节限制。
+
+1. `dsh-compaction-disable.ts` 保留 `compaction-basic` 引擎并设置 `auto: false`。需要压缩时，仅调用一次当前预设的 `compactRegion`，选取不拆分工具调用和结果的前缀。宿主保留原始事件和近期消息。
+2. `dsh-native.ts` 仅拦截交接操作自身的 `compaction` 流，以操作、会话和取消信号限定范围。在预算内单独保留历史用户请求。选定文本可直接保留，或通过有上限且不带工具的 `bili-summary` 请求生成摘要，或显式标注为本地摘录。DSH 提交一个检查点，不是多个代理折叠块。参见[限制与手动 `/compact`](../clients.zh-CN.md#dshdeepseek-harness)。
+3. 后续代理请求从最新 DSH 检查点元数据生成 `<sid>:dsh-cp:<compactionId>`。旧块另存，`mNNNNN` 不能跨代使用。提供商返回 `CONTEXT_WINDOW_EXCEEDED` 后，只有 `replaceGeneration` 前进且实测值低于原值和预算时，才允许每步最多重试一次。
+
 **宿主插件（按宿主）。** dsh shim（divert anthropic-wire 回合；openai 形保持全量重发——#3433） · pi entry-walker（omp 复用同一批 entry） · opencode V1/V2 transform 钩子 · codex Responses-over-WebSocket · claude hook（lane token，#5095） · kimi / zcode 原生 TOML 车道 · workbuddy 配置文件车道（纯 wire，#7456）。每个宿主车道都有 `-native` 启动闸门；`native-intercept.ts` 把宿主 fetch 流量带归因头路由到代理。
 
 **Pi Anthropic 兼容。** 对经 bili 路由的 Anthropic Messages 模型，Pi 插件在会话开始、模型选择和每回合开始前（原生启动完成后）通过宿主模型 API 设置会话级 `compat.supportsMessageThreads=false`。保留其他兼容设置与当前 thinking 等级，不重写共享模型目录或用户配置。Pi 发送全量请求，bili 仍执行正常压缩与工具流水线。原生 thread 增量在此不安全：Pi 计算历史指纹后，bili 传输层才改写历史。这是兼容协商，并非压缩前移实现。OMP 保留已有独立协商；未路由模型与插件关闭状态不变。恢复原生 threads 需要在宿主计算完整请求指纹之前完成压缩。兼容覆盖保留在已选会话模型上，直到下一次选择替换它；关闭路由不会反向修改该快照。若其他监听器选择了不同模型，进行中的兼容协商不会向该模型恢复 thinking 等级。

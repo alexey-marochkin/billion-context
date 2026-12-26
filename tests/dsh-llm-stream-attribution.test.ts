@@ -656,6 +656,18 @@ test("side dispatches (declared purpose) ride verbatim; the main turn rides the 
             assert.deepEqual(mainBody["messages"], [resTagged, { role: "user", content: "new question" }],
                 `main turn: conversation cut to [anchor + delta] — got ${JSON.stringify(mainBody["messages"])}`);
 
+            // Первая пересылка новой контрольной точки не может опираться на якорь из прежнего журнала.
+            const cp = { ...hostMsgs[0], source: { kind: "compact-checkpoint", compactionId: "revision-2" } };
+            const prior = [cp, ...hostMsgs.slice(1)];
+            init = { headers: { "content-type": "application/json" }, body: JSON.stringify(wire) };
+            for await (const _chunk of runWaterfall(handle.events, { sessionId: "env-main-1", messages: prior }, async function* () {
+                assert.equal(_stateHeadersForTest()!(MODEL_URL)?.["x-bili-plugin-conversation"], "env-main-1:dsh-cp:revision-2");
+                await beforeSend(`${proxy.origin}/v1/chat/completions`, init);
+                yield 1;
+            })) { /* drain */ }
+            assert.deepEqual(JSON.parse(init.body!).messages, [wire.messages[0], { role: "assistant", content: "old answer" }, wire.messages[2]]);
+            assert.ok(resTagged.content.includes("bili-anchor"));
+
             // 2. SIDE turn (declared purpose) → the fix: no envelope, no
             //    legacy id stamp — the full vendor body rides the side lane
             //    verbatim (byte-identical to a passthrough request).

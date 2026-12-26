@@ -53,6 +53,8 @@
   inject: [biliBasicCompactionPolicy]
 - id: preset-cordis
   inject: [biliBasicCompactionPolicy]
+- id: preset-chat
+  inject: [biliBasicCompactionPolicy]
 # #2605: DSH's default retry whitelist omits MALFORMED_RESPONSE, so one
 # sampling flake that breaks a tool-call argument JSON kills the whole turn
 # unretried. A patch replaces the targeted row's WHOLE config (no deep

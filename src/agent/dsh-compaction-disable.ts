@@ -79,10 +79,8 @@ export function nativeCompactionEnabled(env: Record<string, string | undefined> 
  *  Coexistence with the upstream plugin is safe: its service name differs and
  *  both overlays are idempotent (disabled:true twice = disabled:true). */
 export const BILI_COMPACTION_DISABLE_SERVICE = "biliBasicCompactionPolicy";
-/** The four Web agent presets the overlay must reach (dsh-web-app roster;
- *  preset-minimal ships no compaction group today — the row is a no-op there
- *  and future-proofs it if one lands). */
-const DSH_WEB_PRESET_IDS = ["preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"] as const;
+/** Стандартные пресеты Web; отсутствующие в конкретной версии строки DSH пропускаются. */
+const DSH_WEB_PRESET_IDS = ["preset-standard", "preset-ptc", "preset-minimal", "preset-cordis", "preset-chat"] as const;
 
 /** The bundle-patch rows gating each Web preset on the overlay service — the
  *  single source of truth shared by the launcher overlay string and pinned
@@ -106,12 +104,13 @@ export function compactionDisablePatchRows(): string {
 const DSH_COMPACTION_VERDICT_KEY = "__BILI_DSH_COMPACTION_VERDICT__";
 
 /** bili-native calls this from apply() when its plan keeps the lane owned. */
-export function declareDshCompactionActive(): void {
-    (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY] = "active";
+export function declareDshCompactionActive(handoff = false): void {
+    (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY] = handoff ? "handoff" : "active";
 }
 
 export function isDshCompactionActive(): boolean {
-    return (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY] === "active";
+    const verdict = (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY];
+    return verdict === "active" || verdict === "handoff";
 }
 
 /** Test hook: forget any declaration (back to "bili-native never ran"). */
@@ -233,19 +232,14 @@ function countCompactionRows(rows: readonly unknown[], native: boolean = nativeC
     return n;
 }
 
-/** Stand dsh's compaction down per the native-compaction switch.
- *  OFF (default, #7154): mark BOTH the automatic backend and the manual command
- *  disabled — on a lane bili owns the command can only fail (#1729), and an
- *  explicit profile disable is never overridden.
- *  ON (#8957): suppress ONLY the automatic listener (config.auto false,
- *  preserving per-preset configuration and passing invalid shapes through for
- *  host validation) and leave the manual command's backend mounted. Pure: returns
- *  detached copies and never mutates the input rows. */
-export function disableBasicCompaction(rows: readonly unknown[], native: boolean = nativeCompactionEnabled()): unknown[] {
+// Оставляем движок для handoff или штатной команды, но не запускаем две автоматики.
+// Явный запрет пользователя не снимаем, исходные строки не изменяем.
+export function disableBasicCompaction(rows: readonly unknown[], native: boolean = nativeCompactionEnabled(),
+    handoff = (globalThis as Record<string, unknown>)[DSH_COMPACTION_VERDICT_KEY] === "handoff"): unknown[] {
     return rows.map((row) => {
         if (row === null || typeof row !== "object") return row;
         const r = row as PresetRow & Record<string, unknown>;
-        if (!native && (r.name === DSH_COMPACTION_BASIC_PACKAGE || r.name === DSH_COMMAND_COMPACT_PACKAGE)) {
+        if (!native && ((!handoff && r.name === DSH_COMPACTION_BASIC_PACKAGE) || r.name === DSH_COMMAND_COMPACT_PACKAGE)) {
             return { ...r, disabled: true };
         }
         if (r.name === DSH_COMPACTION_BASIC_PACKAGE) {
@@ -254,7 +248,7 @@ export function disableBasicCompaction(rows: readonly unknown[], native: boolean
             return { ...r, config: { ...config, auto: false } };
         }
         if (r.group && Array.isArray(r.config)) {
-            return { ...r, config: disableBasicCompaction(r.config, native) };
+            return { ...r, config: disableBasicCompaction(r.config, native, handoff) };
         }
         return row;
     });

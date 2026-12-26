@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Billion Context — DevOS",
-    "description": "Compresses history before moving to a smaller window. Use /acp for status and /compact 200k to target 200,000 tokens. Summaries consume model quota. Do not install alongside the original."
+    "description": "Checks the destination window before sending. If needed, saves a DSH checkpoint with user requests and a summary or marked excerpts. Summaries send selected text to the summary model and consume quota. /acp shows status; /compact 200k requires a proxy snapshot. Do not enable alongside the original."
   }
 }

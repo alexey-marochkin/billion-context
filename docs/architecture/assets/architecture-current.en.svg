@@ -39,7 +39,7 @@
 
   <!-- hosts -->
   <rect x="30" y="112" width="230" height="238" rx="8" fill="#f3f4f6" stroke="#9ca3af"/>
-  <text x="145" y="138" class="h" text-anchor="middle">Host lanes (identity capture in place)</text>
+  <text x="145" y="138" class="h" text-anchor="middle">Host lanes and identity</text>
   <text x="48" y="166" class="b">dsh — shim / incremental envelope</text>
   <text x="48" y="192" class="b">pi — entry-walker capture</text>
   <text x="48" y="218" class="b">opencode — transform hooks</text>
@@ -48,6 +48,15 @@
   <text x="48" y="300" class="s">session id in the request headers;</text>
   <text x="48" y="316" class="s">plugin lanes carry per-element host</text>
   <text x="48" y="332" class="s">msgid in the envelope (#5842 in place)</text>
+
+  <g>
+    <path d="M145,369 V351" fill="none" stroke="#334155" stroke-width="1.5" marker-end="url(#ar)"/>
+    <rect x="30" y="370" width="550" height="104" rx="8" fill="#eff6ff" stroke="#3b82f6"/>
+    <text x="48" y="393" class="h">DevOS · DSH handoff before dispatch</text>
+    <text x="48" y="415" class="b">History + pending input → check destination budget with output reserved</text>
+    <text x="48" y="435" class="b">If needed: compactRegion → one DSH checkpoint → new proxy generation</text>
+    <text x="48" y="455" class="s">Original events stay in DSH. Old proxy blocks keep their own references.</text>
+  </g>
 
   <!-- ingress -->
   <rect x="330" y="148" width="250" height="72" rx="8" fill="#f3f4f6" stroke="#9ca3af"/>

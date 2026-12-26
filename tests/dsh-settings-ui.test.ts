@@ -194,6 +194,17 @@ test("#1809: live /bili/origin route reflects the bound origin", async () => {
             assert.equal(res.headers?.["content-type"], "application/json");
             // #4237: same face flags as the snapshot row — default keeps the tab on.
             assert.deepEqual(JSON.parse(res.body), { origin: "http://127.0.0.1:8787", contextTab: true });
+            const rows: RouteRow[] = [];
+            const session = { id: "chat", deriveMessages: () => [{ role: "user", source: { kind: "compact-checkpoint", compactionId: "h-3" } }] };
+            const host = { ...routeCtx(rows, []), agents: { get: (id: string) => id === session.id ? { session } : undefined } };
+            await apply(host as Parameters<typeof apply>[0]);
+            const read = async (id: string) => {
+                const out = new FakeRes();
+                await rows.find(r => r.path === "/bili/origin")!.handler({ headers: { "x-bili-session-id": id } }, out);
+                return JSON.parse(out.body).conversationId;
+            };
+            assert.equal(await read("chat"), "chat:dsh-cp:h-3");
+            assert.equal(await read("other"), undefined);
         });
     } finally {
         rmrf(home);
@@ -523,7 +534,7 @@ async function mountClient(extra: Record<string, unknown>, slotName = "settings.
         if (h !== undefined) sandboxTimers.delete(h);
         hostClearTimeout(h);
     };
-    Object.assign(sandbox, extra, { setTimeout: trackedSetTimeout, clearTimeout: trackedClearTimeout });
+    Object.assign(sandbox, { AbortController }, extra, { setTimeout: trackedSetTimeout, clearTimeout: trackedClearTimeout });
     vm.createContext(sandbox);
     vm.runInContext(code, sandbox, { filename: "dsh-native-client.bundle.js" });
     assert.equal(registrations.length, 1);
@@ -1908,6 +1919,28 @@ test("#3693: the Context tab surfaces status-poll failures verbatim with a copy 
 // stale frame. The frame is bound to THIS conversation: with the host's
 // session id in props the poll is exact-id, and a fallback-resolved row from
 // a sibling/sub-agent conversation is refused instead of framed.
+test("DSH: вкладка выбирает новое поколение только своего чата, без fallback=latest", async () => {
+    const origin = "http://127.0.0.1:8787";
+    const key = "chat:dsh-cp:point2";
+    const probes: string[] = [];
+    const m = await mountClient({
+        fetch: async (url: string, options?: { headers?: Record<string, string> }) => {
+            if (url.endsWith("/bili/origin")) {
+                assert.equal(options?.headers?.["x-bili-session-id"], "chat");
+                return { ok: true, json: async () => ({ origin, conversationId: key }) };
+            }
+            if (url.endsWith("?embed=1")) return htmlOk();
+            probes.push(url);
+            return { ok: true, json: async () => ({ ok: true, sessionId: "next", conversationId: key, panel: "x" }) };
+        }, setInterval: () => 0, clearInterval: () => {},
+    }, "conversation.view", { sessionId: "chat" });
+    try {
+        m.component(); await tick(); m.component(); await tick();
+        assert.equal(findTag(m.component(), "iframe")?.props?.src, `${origin}/__bili/?embed=1&lang=zh#/session/next`);
+        assert.deepEqual(probes, [`${origin}/__bili/plugin/status?conversationId=${encodeURIComponent(key)}`]);
+    } finally { m.runCleanups(); }
+});
+
 test("#3862: conversation.view Context tab embeds the web UI session page, polls at 10s, and degrades honestly", async () => {
     const SESSION_ID = "01a152ba-38b9-7611-950c-53b211f0dea6";
     const HOST_CONVERSATION_ID = "conv-dsh-main";

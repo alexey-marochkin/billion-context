@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const out = resolve(root, 'tmp/devos-package');
+const out = resolve(root, process.argv[2] ?? 'tmp/devos-package');
 const name = '@devos-dsh/billion-context';
 const source = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'));
 const repository = 'https://github.com/alexey-marochkin/billion-context';
@@ -46,7 +46,7 @@ const scoped = replaceOnce(replaceOnce(patch, 'name: billion-context\n', `name: 
     'name: billion-context/dsh-compaction-gate', `name: '${name}/dsh-compaction-gate'`);
 await writeFile(resolve(out, 'dsh.bundle.patch.yml'), scoped);
 assert(!scoped.includes('name: billion-context'), 'В dsh.bundle.patch.yml осталась unscoped-ссылка name: billion-context');
-for (const preset of ['preset-standard', 'preset-ptc', 'preset-minimal', 'preset-cordis']) {
+for (const preset of ['preset-standard', 'preset-ptc', 'preset-minimal', 'preset-cordis', 'preset-chat']) {
     assert(
         scoped.includes(`- id: ${preset}\n  inject: [biliBasicCompactionPolicy]`),
         `В dsh.bundle.patch.yml отсутствует inject: [biliBasicCompactionPolicy] для ${preset}`,

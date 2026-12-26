@@ -50,6 +50,15 @@
   <text x="48" y="316" class="s">信封里逐元素带宿主 msgid</text>
   <text x="48" y="332" class="s">(#5842 采集器已就位)</text>
 
+  <g>
+    <path d="M145,369 V351" fill="none" stroke="#334155" stroke-width="1.5" marker-end="url(#ar)"/>
+    <rect x="30" y="370" width="550" height="104" rx="8" fill="#eff6ff" stroke="#3b82f6"/>
+    <text x="48" y="393" class="h">DevOS · DSH 发送前的上下文交接</text>
+    <text x="48" y="415" class="b">当前历史 + 待发输入 → 检查目标窗口并预留回复空间</text>
+    <text x="48" y="435" class="b">必要时：compactRegion → 一个 DSH 检查点 → 新代理代次</text>
+    <text x="48" y="455" class="s">原始事件保留在 DSH 日志中。旧代理块的引用仅在原代次中有效。</text>
+  </g>
+
   <!-- ingress -->
   <rect x="330" y="148" width="250" height="72" rx="8" fill="#f3f4f6" stroke="#9ca3af"/>
   <text x="455" y="176" class="h" text-anchor="middle">入站适配器 prepare-*</text>

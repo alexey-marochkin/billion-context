@@ -59,7 +59,7 @@ import { VERSION } from "../version.js";
 import { APIG_RESIGN_SCHEME, unresolvedRefusals } from "../apig-resign.js";
 import { adminRelayEnabled, loadConfigFile, resolveResignSettings } from "../config.js";
 import { decodeRequestBody } from "../content-encoding.js";
-import { dshContextTabEnabled, dshContextTabLabel, guardrailRepetition, limitsDecodedBytes } from "../knobs.js";
+import { dshContextTabEnabled, dshContextTabLabel, egressPlaneGateOn, guardrailRepetition, limitsDecodedBytes } from "../knobs.js";
 import { createIdenticalCallGuard } from "./tool-guardrails.js";
 import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
@@ -82,6 +82,7 @@ import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
 import { configureSessionGate, gateAllowsSession, readSessionGateRemote, writeSessionGate, _resetSessionGateForTest } from "./dsh-session-gate.js";
+import { checkpointKey, dropInheritedAnchors, hasFreshAnchor, registerHandoff, scopedHandoff, splitBytes } from "./dsh-handoff.js";
 export { sideShapedBody } from "./fork-adopt.js";
 export { mediaBytesOfWireBody } from "./media-bytes.js";
 
@@ -118,6 +119,9 @@ type AgentLike = {
     runMaintenance?: <T>(run: (signal: AbortSignal) => Promise<T>) => Promise<T>;
     session?: {
         requestContext?: () => (DshRoute & { contextWindow?: number }) | undefined;
+        deriveMessages?: () => readonly unknown[];
+        surface?: { nodes: readonly number[] };
+        eventAt?: (seq: number) => unknown;
         id?: unknown;
         // #2381: dsh-session Session surface — the EpochHeader the NEXT request
         // is compared against ({config:{provider,model,...}}). dsh-agent-loop
@@ -168,6 +172,7 @@ type PromptAssemblyHook = (assembly: PromptAssembly, context: { agent?: AgentLik
 type CommandOutcome = { kind: "success" | "error"; text: string };
 
 export type PluginContext = {
+    get?: (key: string) => unknown;
     tools: { register: (definition: ToolDefinition) => unknown; get?: (name: string) => unknown };
     commands: { register: (command: { name: string; description: string; input?: { hint: string }; handler: (invocation?: CommandInvocation) => Promise<CommandOutcome> }) => unknown };
     agents: { currentInitiator?: () => AgentLike | undefined; get?: (id: string) => AgentLike | undefined };
@@ -624,7 +629,7 @@ function normalizeModelTarget(provider: unknown, model: unknown): { provider: st
 // pre-#2381 behavior; it never yields a wrong model.
 function sessionModelTargetOf(ctx: PluginContext): { provider: string; model: string } | undefined {
     const scoped = dispatchScope.getStore();
-    if (scoped?.purpose === "bili-summary" && scoped.route) return scoped.route;
+    if (scoped?.route) return scoped.route;
     try {
         const init = ctx.agents?.currentInitiator?.();
         const header = init?.session?.requestHeader?.();
@@ -1100,7 +1105,7 @@ function toolDefinition(tool: ManifestTool): ToolDefinition {
             }
             let out: Awaited<ReturnType<typeof forwardTool>>;
             try {
-                out = await forwardTool(base, sid, tool.name, args, exec.signal, true, exec.callId);
+                out = await forwardTool(base, checkpointKey(sid, exec.agent?.session?.deriveMessages?.()), tool.name, args, exec.signal, true, exec.callId);
             } finally {
                 // Feed the duration back: a legitimately slow identical call
                 // (>=5s, e.g. long polling) restarts the run — same evidence
@@ -1435,6 +1440,7 @@ type GateAttribution =
 // field simply stays off that turn — degradation, never a guess.
 interface LlmDispatchScope {
     sid: string;
+    hostSid?: string;
     route?: DshRoute;
     msgIds: string[] | undefined;
     // #6525: the raw host message list (pi-ai shape: {id, role, content,
@@ -1983,7 +1989,7 @@ async function maybeForkAdoptBeforeSend(ctx: PluginContext, init: RequestInit | 
 // shapes yield undefined so callers fall through to ALS attribution then latest, never throw.
 function invocationSidOf(invocation: CommandInvocation | undefined): string | undefined {
     const sid = invocation?.agent?.session?.id;
-    return typeof sid === "string" && sid.length > 0 ? sid : undefined;
+    return typeof sid === "string" && sid.length > 0 ? checkpointKey(sid, invocation?.agent?.session?.deriveMessages?.()) : undefined;
 }
 
 type FoldPlan = {
@@ -2078,10 +2084,11 @@ async function compactDsh(sid: string, route: DshRoute, target: number, signal: 
                 : `Context: ~${before} → ~${plan.tokens} tokens. Blocks compressed: ${count}.`;
             if (plan.exhausted) throw new Error(ru ? `Осталось ~${plan.tokens} токенов: больше нет безопасных фрагментов для сжатия` : `~${plan.tokens} tokens remain: no safe ranges left`);
             if (!plan.revision || !plan.chunks?.length || !plan.maxChars || !plan.minChars) throw new Error("INVALID_FOLD_PLAN");
-            const limit = Math.floor((plan.maxChars + 2) / plan.chunks.length) - 2;
+            const chunks = route.provider === "antigravity-acp" ? plan.chunks.flatMap(c => splitBytes(c, 134000)) : plan.chunks;
+            const limit = Math.floor((plan.maxChars + 2) / chunks.length) - 2;
             if (limit < plan.minChars || count >= 128) throw new Error("FOLD_BUDGET_EXHAUSTED");
             const parts: string[] = [];
-            for (const chunk of plan.chunks) {
+            for (const chunk of chunks) {
                 signal.throwIfAborted();
                 parts.push(await summarizeDshChunk(route, sid, chunk, limit, maxTokens, signal));
             }
@@ -2114,6 +2121,8 @@ function dshCommandLocale(ctx: PluginContext): () => boolean {
 
 function registerDshCompaction(ctx: PluginContext, russian: () => boolean): void {
     const overrides = new WeakMap<object, DshRoute>();
+    const checked = registerHandoff(ctx, routeInfo, summarizeDshChunk, overrides, persistClientEvent,
+        sid => readSessionGateRemote(sid).catch(() => gateAllowsSession(sid)));
     ctx.on?.("llm/models-updated", clearModelWindows);
     ctx.on?.("agent/request", async (raw: unknown, next: () => unknown) => {
         const config = await next() as DshRoute & { maxTokens?: number };
@@ -2121,7 +2130,7 @@ function registerDshCompaction(ctx: PluginContext, russian: () => boolean): void
         const session = agent?.session;
         const previous = session?.requestContext?.();
         if (!session || typeof session.id !== "string" || !previous?.contextWindow || !config?.provider || !config.model || !signal || signal.aborted) return config;
-        if (!gateAllowsSession(session.id)) return config;
+        if (checked.get(session) === signal || !gateAllowsSession(session.id)) return config;
         const nextModel = await routeInfo(config);
         signal.throwIfAborted();
         const window = nextModel?.contextWindow;
@@ -2130,7 +2139,7 @@ function registerDshCompaction(ctx: PluginContext, russian: () => boolean): void
         const target = Math.floor(Math.min(0.8 * window, window - Math.min(reserved, window / 2)));
         const route = overrides.get(session) ?? { provider: previous.provider, model: previous.model };
         try {
-            await compactDsh(session.id, route, target, signal, russian());
+            await compactDsh(checkpointKey(session.id, session.deriveMessages?.()), route, target, signal, russian());
             signal.throwIfAborted();
         } catch (error) {
             signal.throwIfAborted();
@@ -2239,7 +2248,7 @@ async function statusOutcome(ctx: PluginContext, invocation: CommandInvocation |
     const sid = invocationSidOf(invocation) ?? sessionIdOf(ctx);
     let fellBackToLatest = false;
     let status: Record<string, unknown> | undefined = sid !== undefined ? await fetchStatus(base, sid) : undefined;
-    if (status === undefined) {
+    if (status === undefined && !sid?.includes(":dsh-cp:")) {
         fellBackToLatest = true;
         status = await fetchStatusLatest(base);
     }
@@ -2426,7 +2435,7 @@ async function maybeNegotiatedClaim(url: string, init: RequestInit | undefined):
     const messages = (body as { messages?: unknown }).messages;
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
     const sid = recallConversation(laneKey, recallHistoryFingerprints(messages));
-    if (sid === undefined || !gateAllowsSession(sid)) return undefined;
+    if (sid === undefined || !gateAllowsSession(sid.replace(/:dsh-cp:[a-zA-Z0-9_-]{1,128}$/, ""))) return undefined;
     pendingNegotiatedStamps.set(init, sid);
     const stats = conversationRecallStatsLine();
     persistClientEvent(`bili-native-dsh: model request NEGOTIATED back onto session — takeover gate recalled ${maskUrlForDiagnostics(laneKey)} as a known continuation${stats}; compression and guards stay armed (#4082)`);
@@ -2502,7 +2511,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // kill-switched or disabled bili-native never declares, and the gate then
     // leaves every row stock while its service still lets the presets boot
     // (disabling the plugin must not brick session creation, #3662).
-    declareDshCompactionActive();
+    declareDshCompactionActive(typeof ctx.get === "function" && typeof ctx.on === "function" && typeof ctx.inject === "function");
 
     const owner = beginToolsOwner(ctx);
     register.dead = false;
@@ -2620,9 +2629,16 @@ export async function apply(ctx: PluginContext): Promise<void> {
     const originRoute = {
         kind: "exact" as const,
         path: "/bili/origin",
-        handler: (_req: unknown, res: { writeHead: (status: number, headers?: Record<string, string>) => void; end: (body?: string) => void }): void => {
+        handler: (req: unknown, res: { writeHead: (status: number, headers?: Record<string, string>) => void; end: (body?: string) => void }): void => {
             // #4237: same Context-tab face flags as the snapshot row.
-            const body = JSON.stringify(withCtxTabFace(publishedOrigin()));
+            const info = withCtxTabFace(publishedOrigin());
+            const headers = (req as { headers?: Headers | Record<string, string> })?.headers;
+            const sid = headers instanceof Headers ? headers.get("x-bili-session-id") : headers?.["x-bili-session-id"];
+            if (typeof sid === "string" && sid.length > 0 && sid.length <= 256) {
+                const session = ctx.agents.get?.(sid)?.session;
+                if (session?.id === sid) info.conversationId = checkpointKey(sid, session.deriveMessages?.());
+            }
+            const body = JSON.stringify(info);
             res.writeHead(200, { "content-type": "application/json" });
             res.end(body);
         },
@@ -2725,7 +2741,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
     if (typeof ctx.inject === "function" && typeof ctx.on === "function") {
         const onEvent = ctx.on.bind(ctx);
         ctx.inject(["llm"], () => {
-            onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown; provider?: unknown; model?: unknown }, next: () => AsyncIterable<unknown>) => {
+            onEvent("llm/stream", (options: { sessionId?: unknown; messages?: unknown; purpose?: unknown; provider?: unknown; model?: unknown; signal?: unknown }, next: () => AsyncIterable<unknown>) => {
                 const sid = typeof options?.sessionId === "string" && options.sessionId.length > 0 ? options.sessionId : undefined;
                 if (sid === undefined) return next();
                 // #4491: capture the host message ids riding the same options
@@ -2735,15 +2751,18 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // (dsh sets it on every auxiliary call; conversation leaves it
                 // unset). Absent/odd values simply stay off the turn.
                 const purpose = typeof options?.purpose === "string" && options.purpose.length > 0 && options.purpose.length <= 64 && /^[\x21-\x7e]+$/.test(options.purpose) ? options.purpose : undefined;
-                const scope: LlmDispatchScope = { sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose,
-                    route: purpose === "bili-summary" ? normalizeModelTarget(options.provider, options.model) : undefined };
+                const route = normalizeModelTarget(options.provider, options.model);
+                const checkpoint = scopedHandoff(sid, purpose, route, options.messages, options.signal);
+                if (checkpoint) return checkpoint;
+                const key = purpose === undefined ? checkpointKey(sid, options.messages) : sid;
+                const scope: LlmDispatchScope = { sid: key, hostSid: sid, msgIds: hostMsgIdsOf(options?.messages), messages: options?.messages, purpose, route };
                 // #5403/#5418 v3: feed the per-slot id sequence into the
                 // watermark channel (the fetch chokepoint emits count +
                 // tail-ids; core = pf-channel.ts) — "?" slots ride id-less
                 // elements without poisoning the rest. A failed resolution
                 // (no usable message list at all) CLEARS like every other
                 // adapter — never ride a stale one.
-                pfChannel.pfCaptureIds(sid, pfSlotIdsOf(options?.messages));
+                pfChannel.pfCaptureIds(key, pfSlotIdsOf(options?.messages));
                 // next() may start the adapter's fetch eagerly (inside this
                 // call), and lazy continuations resume on each advance —
                 // runLlmDispatch covers the former, wrapScopedIterable the
@@ -2760,7 +2779,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
             sub.on?.("system-prompt/assemble", async (_assembly: PromptAssembly, { agent }: { agent?: AgentLike }, next: () => Promise<PromptAssembly>) => {
                 const result = await next();
                 const sid = agent?.session?.id;
-                if (typeof sid !== "string" || gateAllowsSession(sid) || owner.definitions.size === 0) return result;
+                if (typeof sid !== "string" || gateAllowsSession(sid) || owner.definitions.size === 0 || !Array.isArray(result.tools)) return result;
                 return { ...result, tools: result.tools.filter((tool) => !owner.definitions.has(tool.name)) };
             });
         });
@@ -3032,7 +3051,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 if (again.state === "ok") {
                     persistClientEvent(`bili-native-dsh: takeover gate attribution recovered after ${attempt} settle-retr${attempt === 1 ? "y" : "ies"} — ${gateKeyOf(url)} claimed (#2924)`);
                     noteAttrRecovery();
-                    return gateAllowsSession(again.sid);
+                    return gateAllowsSession(dispatchScope.getStore()?.hostSid ?? again.sid);
                 }
                 if (again.state === "none") return refuseUnattributed(url, again, body, init);
             }
@@ -3131,7 +3150,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
             // /bili/session-gate): an unclaimed verdict is the opt-out — the
             // request goes DIRECT, uncompressed, exactly like a refused
             // attribution, but WITHOUT the takeover-health refusal accounting.
-            if (!gateAllowsSession(attr.sid)) {
+            if (!gateAllowsSession(dispatchScope.getStore()?.hostSid ?? attr.sid)) {
                 noteSessionGateOptOut(attr.sid);
                 return false;
             }
@@ -3402,8 +3421,21 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // happens to end with the newest message today, but learning must not
         // rest on that shape).
         await maybeRecallBeforeSend(ctx, url, init);
-        await maybeForkAdoptBeforeSend(ctx, init);
-        await maybeIncrementalNative(url, init);
+        const scope = dispatchScope.getStore();
+        if (!scope?.hostSid || scope.hostSid === scope.sid) {
+            await maybeForkAdoptBeforeSend(ctx, init);
+        } else if (init && egressPlaneGateOn() && !hasFreshAnchor(ctx.agents.get?.(scope.hostSid)?.session, scope.sid)) {
+            // Полный первый запрос в новый журнал: старый якорь обрезал бы префикс ещё до загрузки контрольной точки.
+            const body = await parsedBodyOnce(init);
+            if (body && typeof body === "object" && dropInheritedAnchors(body as Record<string, unknown>)) {
+                init.body = JSON.stringify(body);
+                const headers = new Headers(init.headers);
+                headers.delete("content-encoding");
+                headers.delete("content-length");
+                init.headers = headers;
+            }
+        }
+        if (scope?.purpose === undefined) await maybeIncrementalNative(url, init);
         await maybeStampEnvelopeMsgIds(ctx, url, init);
         // #5841: warm the model-window cache BEFORE headersFor reads it. The
         // first request of a process used to fire refreshModelInfo (async) from

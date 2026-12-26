@@ -13,6 +13,7 @@
 
 読み方:
 
+- **DevOS 拡張（DSH `0.3.0-rc.5`）。** プロキシに送信する前に、ホストは長い履歴の先頭部分を DSH のチェックポイントに置き換え、プロキシ側に新しい世代を作成できます。直前のプロバイダーが HTTP プロキシを経由している必要はありません。[ホストレーン](./architecture/lanes.ja.md)を参照してください。
 - **左から右へは 1 つのモデルリクエストの流れです。** ホストレーン（dsh / pi / opencode / codex / ベアプロキシクライアント）はすでにアイデンティティ（ヘッダー内のセッション ID。プラグインレーンはエンベロープ内で要素ごとのホスト msgid を保持 — #5842 コレクター）を保持しています。イングレスアダプター（`prepare-*`）はワイヤーを正規化し、`lane-decisions` はリクエストの形状 × スティッキーセッションバインディングに基づいてリクエストを 4 つのレーンのいずれかにルーティングします。レーンは正規化されたコアを **acp-kernel** 圧縮エンジン（フォールド判定 / サマリー / リファレンス台帳 — コアはホスト作業によって書き換えられることはありません）に渡し、エグレスマッピング（`coreTo*`）は 4 つのワイヤー向けに再シリアライズし、モデルエンドポイントが応答します。
 - **インディゴ色の帯は単一の SQLite ファイル**（スキーマ v11）です：行レベルのソースオブトゥルース。12 個のテーブルチップと赤い **kstate JSON** チップ。
 - **右側の 3 つの赤いボックスは、#5643 の進化（スナップショットテーブル圧縮基盤）が対象とする構造的なペインポイント**です：3 か所に分散して存在する状態、ディスクに永続化されないホストアイデンティティ、そして統一されたスナップショットテーブルではなく各スライスを個別にパッチするファストパス。下部のストリップは進化の目標（6 段階の固定チェーン、単一のストレージソースオブトゥルース）を示しています — これは*提案*（#5643）であり、まだ構築されていません。
@@ -23,7 +24,7 @@
 |---|---|---|---|
 | `storage` | 統合 SQLite: テーブルファミリー、kstate、チェックポイント、GC | [storage.md](./architecture/storage.md) · [zh](./architecture/storage.zh-CN.md) · [ja](./architecture/storage.ja.md) | ✅ |
 | `pipeline` | リクエストパイプライン（handle / prepare-* / relay / inject） | [pipeline.md](./architecture/pipeline.md) · [zh](./architecture/pipeline.zh-CN.md) · [ja](./architecture/pipeline.ja.md) | ✅ |
-| `lanes` | ホストレーン（dsh / pi / opencode / codex / ベアプロキシ + lane-decisions） | [lanes.md](./architecture/lanes.md) · [zh](./architecture/lanes.zh-CN.md) · [ja](./architecture/lanes.ja.md) | ✅ |
+| `lanes` | ホストレーン（DSH チェックポイントによる引き継ぎ / pi / opencode / codex / ベアプロキシ + lane-decisions） | [lanes.md](./architecture/lanes.md) · [zh](./architecture/lanes.zh-CN.md) · [ja](./architecture/lanes.ja.md) | ✅ |
 | `kernel` | 圧縮エンジン（acp-kernel: フォールド、サマリー、リファレンス台帳） | [kernel.md](./architecture/kernel.md) · [zh](./architecture/kernel.zh-CN.md) · [ja](./architecture/kernel.ja.md) | ✅ |
 | `identity` | セッションおよびメッセージのアイデンティティ（セッション ID、ペルソナフォーク、msgid チャネル） | [identity.md](./architecture/identity.md) · [zh](./architecture/identity.zh-CN.md) · [ja](./architecture/identity.ja.md) | ✅ |
 | `fastpaths` | ファストパス（増分レーン、v5 ウォーターマーク、D レーンのスナップショットレンダリング） | [fastpaths.md](./architecture/fastpaths.md) · [zh](./architecture/fastpaths.zh-CN.md) · [ja](./architecture/fastpaths.ja.md) | ✅ |

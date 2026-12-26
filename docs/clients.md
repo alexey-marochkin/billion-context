@@ -11,6 +11,8 @@ behave and you want to know why.
 
 ## dsh (deepseek-harness)
 
+**DevOS fork on DSH `0.3.0-rc.5`:** install the local `@devos-dsh/billion-context` `.tgz` with the DSH plugin manager after disabling or removing the original bundle. Restart DSH fully. Do not activate both bundles. The unscoped registry and launcher instructions below refer to upstream, not this archive.
+
 Two lanes, same plugin (#941):
 
 - **Launcher:** `bili dsh` injects the full native plugin through a
@@ -19,7 +21,7 @@ Two lanes, same plugin (#941):
   `x-bili-plugin` + the dsh session id (plugin mode), and `/acp` is
    session-bound. dsh's native auto-compaction is disabled in the same patch
    (host-plane `compaction-basic` → `auto: false`; web-profile preset
-   instances are disabled at load time by the #3354 overlay); manual
+   triggers are disabled at load time by the #3354 overlay); manual
    `/compact` stays available in non-web profiles. The
   same patch also adds `MALFORMED_RESPONSE` to the built-in DeepSeek routes'
   retry whitelist, so one sampling flake that breaks a tool-call argument JSON
@@ -128,25 +130,25 @@ Two lanes, same plugin (#941):
      beside `bili-native`, mounted by the same patch layers, so it stays
      alive when `bili-native` is disabled or kill-switched (#3662) —
      registers a cordis `internal/config` overlay (vendored from
-     deshark42/dsh-compaction-basic-disable, MIT) that marks the preset's
-     `compaction-basic` and `command-compact` rows `disabled: true` while
-     bili owns the lane, and the preset gate rows in the bundle patch make
-     each Web preset wait for that overlay's service before it can register.
-     Native
-    auto-compaction remains OFF. This fork registers its own ACP-backed
-    `/compact` unless `BILI_DSH_NATIVE_COMPACTION=1` explicitly selects
-    the stock command. Since #4147 the overlay matches
+     deshark42/dsh-compaction-basic-disable, MIT). Presets wait for the gate
+     service before registering. In DevOS handoff mode the overlay keeps the
+     preset's `compaction-basic` engine available with `auto: false` for
+     `compactRegion`, without undoing an explicit disable. It disables the
+     stock `command-compact` in favor of the fork's proxy-backed `/compact`.
+     `BILI_DSH_NATIVE_COMPACTION=1` selects the stock manual command instead,
+     not native automatic compaction. With neither handoff support nor that
+     opt-in, both preset rows are disabled. Since #4147 the overlay matches
     STRUCTURALLY — any entry whose resolved `config.plugins` nests
-    `compaction-basic`/`command-compact` rows gets them disabled, custom
-    and profile-local presets exactly like the factory ones (the four
+    `compaction-basic`/`command-compact` rows gets the same policy, custom
+    and profile-local presets exactly like the factory ones (the
     gate-row ids in `dsh.bundle.patch.yml` are ordering insurance for the
     factory roster, not the coverage boundary — a profile shipping other
     preset ids is covered by the structural walk). The one-time `[dsh-client]`
     boot note names the actual entries the overlay rewrote (#3962), so a
     patch-row miss on a renamed roster is visible without reading the host
     loader log. The overlay rides an
-    INTERNAL dsh hook and is version-sensitive — if you still see a dsh
-    compaction checkpoint land on a newer/older dsh build, fall back to the
+    INTERNAL dsh hook and is version-sensitive — if **stock automatic**
+    compaction runs independently of the fork's handoff, fall back to the
     #2474 recipe: a profile-level patch (your profile's `cordis.patch.yml`,
     applied after every bundle) overrides preset-standard by id with a
     FULL-SNAPSHOT `config` — copy the complete preset config from
@@ -200,28 +202,54 @@ spawn mode (a loopback proxy target is never proxied, so the MITM envs are
 simply bypassed); already-routed `/bili/`-prefixed requests pass through
 untouched except for header stamping.
 
-**This fork: DSH model switches.** Before the first request with a smaller
-window (including turning off 1M on the same model), bili checks the last
-session snapshot. When necessary it asks the previous DSH model for summaries
-without tools and saves each validated block before requesting another.
-Failure stops that request before DSH records the new header. A retry uses
-saved blocks. For Responses summaries only, a WebSocket disconnect before the
-first event can be retried over HTTP/SSE; partial replies are never replayed.
-Use `/compact` (half the previous window) or `/compact 200k` (target size,
-not amount to remove) when idle. `/compact model provider/model` explicitly
-sends excerpts to that DSH route for this live session; `/compact model auto`
-restores the previous route. The stock command stays disabled.
+**DevOS: switching models in the same chat.** With bili enabled for this chat,
+select a model and send a message. `agent/pre-step` checks the DSH history,
+previous tool schemas and pending input against the destination window, reserving
+space for the response. A provider change can matter even at the same window
+size, as can turning off 1M on Astra. Switching **to** `antigravity-acp` can
+trigger earlier because cold replay also has a byte limit. No prior HTTP
+snapshot is needed for this check.
+
+- If necessary, `compactRegion` replaces a balanced prefix with **one DSH
+  checkpoint**, preserving the system head, recent tail and tool-call/result
+  pairing. User request text and attachment references from the span are kept
+  separately from the notes. Notes draw on answers, agent messages, prior
+  checkpoints and recognized successful `compress` summaries, not raw tool
+  logs, reasoning blocks or binary attachments. The normal text budget is
+  up to 42,000 UTF-8 bytes **total** for Antigravity ACP; other destinations
+  can allow extra room for long user requests within the available window.
+- Text that fits needs no model call. Otherwise up to 12 tool-free `bili-summary`
+  calls (at most 134,000 UTF-8 bytes of content each) plus an optional synthesis
+  consume quota, normally on the last model that answered. If summarization
+  fails or exceeds limits, `Local excerpts only` marks selected passages from
+  the beginning and end, **not** a complete reconstruction. Cancellation stops
+  the handoff. If even the pinned requests or protected
+  messages cannot fit, preparation can stop with `MODEL_SWITCH_COMPACTION_FAILED`;
+  reduce the new input or choose a larger window. Committed checkpoints remain.
+- The DSH log and earlier proxy blocks are retained separately. A checkpoint
+  starts a new proxy generation; **do not use old `mNNNNN` references** to
+  recover earlier messages in the new generation. Consult the original log or
+  earlier proxy session. A provider `CONTEXT_WINDOW_EXCEEDED` permits at most
+  one retry per step, only after a verified reduction below the input budget.
+
+**Manual proxy compression** is separate from the automatic handoff. When idle,
+use `/compact` (half the last window) or `/compact 200k` (a target, not an amount
+to remove). The command needs this proxy session's snapshot; the official
+Antigravity ACP transport may not have one. It saves validated blocks as it
+goes. `/compact model provider/model` lets that trusted route receive selected
+chat text for both manual and automatic summaries in this live session;
+`/compact model auto` clears the override. These arguments belong to the fork's
+command, not the stock command. For Responses summaries only, a WebSocket
+disconnect before the first event can be retried over HTTP/SSE; partial replies
+are never replayed.
 
 **Host-side context meters diverge from the model's view by design (#2837):**
 in plugin mode the host's durable session log
-deliberately stays lossless — the full unfolded history is re-sent for
-prefix-cache and strict-echo reasons (technical-notes.md, "Two compression
-modes"). Any meter a host or its plugins compute from that local log therefore
-measures the UNFOLDED local surface, not what the next request actually
-carries — a local figure far above the real input while compression is active
-is expected, not a stuck compressor. The effective size is the proxy's: read
+retains original events, but the active DSH history may already include a
+checkpoint. Proxy folds can reduce it further. For proxied requests compare
 `/acp` (or `GET /__bili/plugin/status` → `contextTokens`, provenance in
-`contextTokensSource`) instead of re-deriving it locally.
+`contextTokensSource`) with the matching session and generation, not a different
+session shown as a fallback. Only the provider can confirm actual input usage.
 
 **The dsh client ships a Context tab for this (#3862):** the native plugin
 registers a session-scoped `Context` tab in dsh's conversation view (right of
