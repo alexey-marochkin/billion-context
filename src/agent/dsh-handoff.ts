@@ -41,6 +41,13 @@ export function checkpointKey(sid: string, messages: unknown): string {
 const anchor = /\x3cbili-anchor rid="\d{1,15}"\x3e\x3c\/bili-anchor\x3e/g;
 type ReplaySurface = { surface?: { nodes: readonly number[] }; eventAt?: (seq: number) => unknown };
 
+// В результате инструмента сервер ставит якорь только в конце квитанции compress.
+// Посреди вывода команды это пример кода, а не указание отрезать начало чата.
+export function hasDshAnchor(text: string, tool: boolean): boolean {
+    if (!text.includes("\x3cbili-anchor ")) return false;
+    return tool ? /\x3cbili-anchor rid="\d{1,15}"\x3e\x3c\/bili-anchor\x3e\s*$/.test(text) : !!text.match(anchor);
+}
+
 // В сохранённом хвосте номера предыдущего журнала не принадлежат новой контрольной точке.
 // Порядок на surface не хронологический: сравниваем seq ответа с seq контрольной точки, в том числе после перезапуска.
 export function hasFreshAnchor(session: ReplaySurface | undefined, key: string): boolean {
@@ -54,32 +61,40 @@ export function hasFreshAnchor(session: ReplaySurface | undefined, key: string):
             return key.endsWith(`:dsh-cp:${event.data.source.compactionId}`) && reply > seq;
         }
         if (reply < 0 && (event.type === "assistant/message" || event.type === "tool/result") &&
-            event.data?.message?.content.some(c => c.type === "text" && c.text?.match(anchor))) reply = seq;
+            event.data?.message?.content.some(c => c.type === "text" && hasDshAnchor(c.text ?? "", event.type === "tool/result"))) reply = seq;
     }
     return false;
 }
 
 // Только уже декодированная копия исходящего тела: не трогаем аргументы, подписи, рассуждения, ввод и журнал DSH.
-export function dropInheritedAnchors(payload: Record<string, unknown>): boolean {
+export function dropInheritedAnchors(payload: Record<string, unknown>, inherited = true): boolean {
     const conversation = payload.messages ?? payload.input ?? payload.contents;
     if (!Array.isArray(conversation)) return false;
     let changed = false;
-    const strip = (record: Record<string, unknown>, key: string) => {
+    const strip = (record: Record<string, unknown>, key: string, tool = true) => {
         const value = record[key];
-        if (typeof value !== "string") return;
-        const text = value.replace(anchor, "");
+        if (typeof value !== "string" || (!tool && !inherited) || !value.includes("\x3cbili-anchor ")) return;
+        // Экранируем цитату до выбора границы и на стороне клиента, и для сырого сканера прокси.
+        const end = value.trimEnd().length;
+        const text = value.replace(anchor, (tag: string, offset: number) => {
+            if (tool && offset + tag.length < end) return "&lt;" + tag.slice(1);
+            return inherited ? "" : tag;
+        });
         if (text !== value) { record[key] = text; changed = true; }
     };
     for (const msg of conversation) {
         if (!msg || typeof msg !== "object") continue;
         const reply = msg.role === "assistant" || msg.role === "model" || msg.role === "tool";
-        if (reply) strip(msg, "content");
-        if (msg.type === "function_call_output" || msg.type === "custom_tool_call_output") strip(msg, "output");
+        if (reply) strip(msg, "content", msg.role === "tool");
+        if (msg.type === "function_call_output" || msg.type === "custom_tool_call_output") {
+            strip(msg, "output");
+            if (Array.isArray(msg.output)) for (const item of msg.output) if (item?.type === "input_text") strip(item, "text");
+        }
         const parts = msg.parts ?? msg.content;
         if (!Array.isArray(parts)) continue;
         for (const part of parts) {
             if (!part || typeof part !== "object") continue;
-            if (reply && !part.thought && [undefined, "text", "output_text", "input_text"].includes(part.type)) strip(part, "text");
+            if (reply && !part.thought && [undefined, "text", "output_text", "input_text"].includes(part.type)) strip(part, "text", msg.role === "tool");
             if (part.type === "tool_result") {
                 strip(part, "content");
                 if (Array.isArray(part.content)) for (const item of part.content) if (item?.type === "text") strip(item, "text");
@@ -298,7 +313,7 @@ export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary
             if (!firstStep || !coldReplay?.()) return false;
             // Повторно открытый чат с выданным якорем продолжит инкрементальную отправку.
             if (messages.some(m => (m?.role === "assistant" || m?.role === "tool") &&
-                m.content.some(c => c.type === "text" && c.text?.match(anchor)))) return false;
+                m.content.some(c => c.type === "text" && hasDshAnchor(c.text ?? "", m.role === "tool")))) return false;
         }
         if (!await enabled(session.id)) return false;
         signal.throwIfAborted();

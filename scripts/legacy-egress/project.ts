@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { createInitialState, type CompressionBlock, type CoreMessage, type CoverageRange } from "acp-kernel";
+import { hasDshAnchor } from "../../src/agent/dsh-handoff.js";
 import { blockContentSnapshot, type BlockContent } from "../../src/session.js";
 import { buildEgressBlockSnapshots, diffBlockSet, extractKstateConstants, legacyArchiveId } from "../../src/storage/egress-block.js";
 import { assertEgressCitationInvariant, buildEgressViewRows, stampEgressOpCitations } from "../../src/storage/egress-record.js";
@@ -29,7 +30,7 @@ function importMessages(store: UnifiedStore, sid: string, plan: IdentityPlan): I
             check(core.id === row.msgId && core.role === row.role && core.contentType === row.kind &&
                 ["user", "assistant", "tool", "system"].includes(core.role), "неверная идентичность сообщения");
             if ((core.role === "assistant" || core.role === "tool") && core.contentType !== "tool-call" && core.contentType !== "reasoning") {
-                check(!/\x3cbili-anchor rid="\d{1,15}"\x3e\x3c\/bili-anchor\x3e/.test(core.text ?? ""),
+                check(!hasDshAnchor(core.text ?? "", core.role === "tool" && core.contentType === "tool-result"),
                     "исходный снимок содержит якорь другого поколения; автоматический переход небезопасен");
             }
             check(!row.content.includes('"imageBase64":{"$media":') && !/;base64,\{\$media:[0-9a-f]{64}\}/.test(row.content), "не восстановлены байты вложения");

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { disableBasicCompaction } from "../src/agent/dsh-compaction-disable.ts";
 import { checkpointKey, dropInheritedAnchors, handoffSummary, handoffRange, hasFreshAnchor, inputBudget, registerHandoff, splitBytes, type HistoryMessage } from "../src/agent/dsh-handoff.ts";
+import { findLastAnchorIndex } from "../src/agent/envelope-client.ts";
+import { scanAnchorTags } from "../src/server/egress-anchor.ts";
 
 const text = (value: string) => ({ type: "text", text: value });
 const user = (value: string): HistoryMessage => ({ role: "user", source: { kind: "user" }, content: [text(value)] });
@@ -55,6 +57,25 @@ test("DSH: на восстановленной поверхности якорь
     assert.deepEqual(input, [{ role: "user", content: tag }, { type: "function_call_output", output: "receipt" },
         { role: "assistant", content: [{ type: "output_text", text: "answer" }, { type: "reasoning", text: tag }] }]);
     assert.equal(dropInheritedAnchors({ input }), false);
+});
+
+test("DSH: цитата в выводе команды не режет историю через клиент и прокси, квитанция остаётся якорем", () => {
+    const tag = '\x3cbili-anchor rid="2"\x3e\x3c/bili-anchor\x3e';
+    const sample = `test('ответ${tag}', true)`;
+    const input = [{ role: "user", content: "начало" }, { type: "function_call_output", output: sample }];
+    assert.equal(dropInheritedAnchors({ input }, false), true);
+    assert.equal(findLastAnchorIndex(input, "responses"), -1);
+    assert.deepEqual(scanAnchorTags(JSON.stringify({ input })), []);
+    assert.equal(dropInheritedAnchors({ input }, false), false);
+    input.push({ type: "function_call_output", output: `квитанция\n${tag}\n` });
+    assert.equal(dropInheritedAnchors({ input }, false), false);
+    assert.equal(findLastAnchorIndex(input, "responses"), 2);
+    assert.equal(scanAnchorTags(JSON.stringify({ input })).length, 1);
+    const eventAt = (seq: number) => seq === 1 ? { type: "user/message", data: checkpoint } :
+        { type: "tool/result", data: { message: { content: [text(seq === 2 ? sample : "квитанция\n" + tag)] } } };
+    const key = checkpointKey("s", [checkpoint]);
+    assert.equal(hasFreshAnchor({ surface: { nodes: [1, 2] }, eventAt }, key), false);
+    assert.equal(hasFreshAnchor({ surface: { nodes: [1, 2, 3] }, eventAt }, key), true);
 });
 
 test("DSH: внутри длинного шага сохраняем последний вопрос и незавершённый хвост инструментов", () => {

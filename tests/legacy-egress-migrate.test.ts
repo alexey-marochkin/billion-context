@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { createCore, defaultConfig, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import { migrate } from "../scripts/legacy-egress/migrate.js";
+import { combine } from "../scripts/legacy-egress/combine.js";
 import { resolveDecompress, executeSearchContextTarget } from "../src/decompress-shared.js";
 import { createSession, getSession, _resetSessionsForTest } from "../src/session.js";
 import { handlePluginTool, _resetPluginStateForTest } from "../src/plugin.js";
@@ -29,7 +30,7 @@ const block = (blockId: string, ids: string[], children: string[] = []): Compres
     startRef: "m00021", endRef: "m00035",
 });
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, toolText = "результат", sourceId = sid, install = sid.slice(8)) {
     const root = mkdtempSync(join(tmpdir(), "legacy-migration-"));
     t.after(() => rmSync(root, { force: true, recursive: true, maxRetries: 5 }));
     const source = join(root, "источник.db"), out = join(root, "проверено");
@@ -45,22 +46,23 @@ function fixture(t: TestContext) {
         const messages: CoreMessage[] = [
             { id: first, role: "user", contentType: "text", text: "Вопрос", ts: 2 },
             { id: second, role: "assistant", contentType: "tool-call", text: '{"x":1}', toolCallId: "call", toolName: "f", ts: 4 },
-            { id: third, role: "tool", contentType: "tool-result", text: "результат", toolCallId: "call", ts: 6 },
+            { id: third, role: "tool", contentType: "tool-result", text: toolText, toolCallId: "call", ts: 6 },
         ];
         Object.assign(messages[0], { imageBase64: media, rawResponsesItem: { url: `data:image/png;base64,${media}` } });
-        const data = planIngest({ id: sid, createdAt: 1, lastSeen: 8, meta: { protocol: "responses" }, stats: {},
+        const data = planIngest({ id: sourceId, createdAt: 1, lastSeen: 8, meta: { protocol: "responses" }, stats: {},
             metadata: { pluginAgent: "dsh" }, lastMessages: messages, pluginSnapshot: [messages[1], messages[2], messages[0]],
             state: { blocks: [block("b1", [first]), block("b2", [third]), block("b3", [first, third], ["b1", "b2"])],
                 messageRefs: { byRaw: { [first]: "m00021", [second]: "m00023", [third]: "m00035" }, byRef: {} },
                 nextBlockId: 4, nextRunId: 2 },
             blockContents: new Map([
-                ["b1", { one: null, full: { text: "Скрытый первоисточник", count: 1 } }],
+                ["b1", { one: null, full: { text: `Скрытый первоисточник ${toolText}`, count: 1 } }],
                 ["b2", { one: { text: "Первый уровень", count: 1 }, full: { text: "Архив результата", count: 1 } }],
             ]),
         });
         assert.ok(store.ingestSession(data, undefined, { completeLog: true }));
-        store.egressUsageAppend(sid, [{ type: "M", at: 4 }]);
-        store.setSessionExt(sid, "usage:stats", { requests: 1 });
+        store.egressUsageAppend(sourceId, [{ type: "M", at: 4 }]);
+        store.setSessionExt(sourceId, "usage:stats", { requests: 1 });
+        store.setKv("rollout", "install-id", { id: install });
         store.setSessionExt("disabled-before-first-request", "mc:enabled", false);
     } finally { store.close(); }
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
@@ -117,7 +119,7 @@ test("Миграция сохраняет порядок, байты фото, �
             assert.match(resolveDecompress({ blockId: "b1" }, ctx).text, /Живой блок/);
             assert.match(resolveDecompress({ blockId: "legacy:b2" }, ctx).text, /Первый уровень/);
             assert.match(resolveDecompress({ blockId: "legacy:b2", full: true }, ctx).text, /Архив результата/);
-            assert.match(resolveDecompress({ blockId: "legacy:b3" }, ctx).text, /Скрытый первоисточник\n\nАрхив результата/);
+            assert.match(resolveDecompress({ blockId: "legacy:b3" }, ctx).text, /Скрытый первоисточник результат\n\nАрхив результата/);
             assert.equal(session.stats.wholeBlockRestores, 1);
             assert.equal(session.state.blocks.length, 1);
             const cp = { ...ctx, session: { ...session, id: `${sid}:dsh-cp:cp1` } };
@@ -198,6 +200,69 @@ test("Маршрут legacy требует свой нативный sid и не
         resetToolRingForTest();
         _resetStoreForTest();
     }
+});
+
+for (const cp of [false, true]) test(`Два архива: разные оригиналы одного b1, контрольная точка=${cp}`, async t => {
+    const a = fixture(t, "прошлое");
+    const b = fixture(t, "продолжение", cp ? `${sid}:dsh-cp:cp1` : sid);
+    await migrate(a.source, a.out);
+    await migrate(b.source, b.out);
+    const pair = join(a.root, "пара");
+    await combine(a.out, b.out, pair);
+    const prefix = cp ? "legacy:recent:cp1:" : "legacy:recent:";
+    const server = new SessionStore({ enabled: true, dir: pair, debounceMs: 60000 });
+    _setStoreForTest(server);
+    try {
+        assert.ok(await server.waitForReplicas(5000));
+        assert.equal(server.egressOpLogStore()!.getSessionExt("disabled-before-first-request", "mc:enabled"), false);
+        const session = createSession(`${sid}:dsh-cp:next`);
+        session.metadata = { pluginAgent: "dsh", egressAuthority: true };
+        const ctx = { session, core: createCore(), config: defaultConfig(100000), messages: [], log: () => {} };
+        const search = executeSearchContextTarget({ query: "legacy: первоисточник" }, ctx.core, session.id, session.state, ctx);
+        assert.ok(search.text.includes("legacy:b1 (") && search.text.includes(`${prefix}b1 (`));
+        assert.match(resolveDecompress({ blockId: "legacy:b1" }, ctx).text, /первоисточник прошлое/);
+        assert.match(resolveDecompress({ blockId: `${prefix}b1` }, ctx).text, /первоисточник продолжение/);
+        assert.equal(resolveDecompress({ blockId: "legacy:recent:cp2:b1" }, ctx).outcome, "failure");
+        assert.equal(resolveDecompress({ blockId: "legacy:recent:../b1" }, ctx).outcome, "failure");
+        const list = resolveDecompress({ imageRef: "legacy:list" }, ctx).text;
+        assert.ok(list.includes("legacy:i1 ") && list.includes(`${prefix}i1 `));
+        const image = resolveDecompress({ imageRef: `${prefix}i1` }, ctx);
+        assert.equal(image.outcome, "success");
+        assert.equal(readFileSync(image.text.split("\n")[1]).toString("base64"), media);
+        const other = { ...ctx, session: { ...session, id: `${sid}|sub:123` } };
+        assert.equal(resolveDecompress({ blockId: `${prefix}b1` }, other).outcome, "failure");
+        assert.equal(resolveDecompress({ imageRef: `${prefix}i1` }, other).outcome, "failure");
+    } finally { _resetStoreForTest(); }
+});
+
+test("Постороннюю установку, повтор одного поколения и изменённый архив нельзя присоединить", async t => {
+    const a = fixture(t), b = fixture(t, "результат", sid, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    await migrate(a.source, a.out);
+    await migrate(b.source, b.out);
+    const pair = join(a.root, "пара");
+    await assert.rejects(combine(a.out, b.out, pair), /общая установка/);
+    await assert.rejects(combine(a.out, a.out, pair), /разные поколения/);
+    const bad = new DatabaseSync(b.archive);
+    bad.exec("DELETE FROM session_ext");
+    bad.close();
+    await assert.rejects(combine(a.out, b.out, pair), /изменён файл/);
+    assert.equal(existsSync(pair), false);
+});
+
+test("Встроенный пример якоря сохраняется дословно, настоящая квитанция блокирует перенос", async t => {
+    const tag = '\x3cbili-anchor rid="2"\x3e\x3c/bili-anchor\x3e';
+    const example = `test('ответ${tag}', true)`;
+    const source = fixture(t, example);
+    await migrate(source.source, source.out);
+    UnifiedStore.readStandalone(source.archive, store => {
+        const tools = store.egressStateView(legacyArchiveId(sid)).filter(row => row.role === "tool");
+        assert.equal(tools.length, 1);
+        const text = JSON.parse(tools[0].bytes).text;
+        assert.equal(text.slice(text.indexOf("\n") + 1), example);
+    });
+    const receipt = fixture(t, "квитанция\n" + tag + "\n");
+    await assert.rejects(migrate(receipt.source, receipt.out), /якорь другого поколения/);
+    assert.equal(existsSync(receipt.out), false);
 });
 
 test("При конфликте версий нельзя приписать блоку ни одну из них, снимок читается", async t => {

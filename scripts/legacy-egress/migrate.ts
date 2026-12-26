@@ -9,7 +9,7 @@ import { assertSnapshotDestination, assertSnapshotSource, prepareSnapshot } from
 import { audit, immutable, readSnapshot, verifyLegacy } from "./audit.js";
 import { check, projectSession, type Projection } from "./project.js";
 
-async function checksum(path: string) {
+export async function checksum(path: string) {
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(path)) hash.update(chunk);
     return hash.digest("hex");
@@ -58,44 +58,20 @@ function convert(legacy: string, archive: string, index: string) {
     return plans;
 }
 
-// Точка публикации — переименование проверенного каталога внутри того же тома.
-// Целевая папка должна отсутствовать; переключение профиля здесь не выполняется.
-export async function migrate(source: string, destination: string) {
+// Временная папка остаётся в том же закрытом каталоге. Готовый комплект появляется
+// только после успешной проверки всех файлов, без замены прежнего результата.
+export async function publishSnapshot<T>(destination: string, build: (stage: string) => Promise<T>) {
     check(process.env.BILI_ROLLOUT_EGRESS_PLANE === "1" && process.env.BILI_CONFIG_FILE && process.env.BILI_SESSIONS_DIR,
         "задайте изолированные BILI_CONFIG_FILE, BILI_SESSIONS_DIR и BILI_ROLLOUT_EGRESS_PLANE=1");
-    const started = Date.now();
-    source = resolve(source);
     destination = resolve(destination);
-    const before = assertSnapshotSource(source);
     assertSnapshotDestination(destination);
     check(basename(destination).toLowerCase() !== "sessions" && relative(process.env.BILI_SESSIONS_DIR, destination),
         "используйте отдельный каталог результата");
-    const sourceSha256 = await checksum(source);
     const stage = mkdtempSync(join(dirname(destination), ".legacy-egress-"));
     const owned = lstatSync(stage, { bigint: true });
-    const legacy = join(stage, "legacy.db"), archive = join(stage, "legacy-egress.db"), index = join(stage, "index.db");
     let published = false;
     try {
-        await prepareSnapshot(source, legacy);
-        const verified = verifyLegacy(source, legacy);
-        const plans = convert(legacy, archive, index);
-        audit(archive, legacy, plans);
-        const after = assertSnapshotSource(source);
-        check(before.dev === after.dev && before.ino === after.ino && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs &&
-            sourceSha256 === await checksum(source), "исходный файл изменился");
-        const sum = (pick: (p: Projection) => number) => plans.reduce((n, p) => n + pick(p), 0);
-        check(sum(p => p.legacy) === verified.rows.messages && sum(p => p.blocks.size) === verified.rows.blocks,
-            "не все объекты учтены");
-        const report = {
-            format: "legacy-dsh-v1", sourceSha256, indexSha256: await checksum(index), legacySha256: await checksum(legacy),
-            archiveSha256: await checksum(archive), archiveBytes: statSync(archive).size,
-            indexBytes: statSync(index).size, legacyBytes: statSync(legacy).size, sessions: plans.length, verified,
-            snapshotMessages: sum(p => p.messages), retired: sum(p => p.retired),
-            outsideSnapshot: sum(p => p.legacy - p.retired - p.messages), originalActive: sum(p => p.originalActive),
-            withCoverage: sum(p => p.withCoverage), reconstructed: sum(p => p.reconstructed),
-            exactRefs: sum(p => p.exactRefs), ambiguousRefs: sum(p => p.ambiguousRefs), missingRefs: sum(p => p.missingRefs),
-            elapsedMs: Date.now() - started, maxRssKiB: process.resourceUsage().maxRSS,
-        };
+        const report = await build(stage);
         writeFileSync(join(stage, "report.json"), JSON.stringify(report, null, 2) + "\n", { mode: 0o600, flag: "wx" });
         assertSnapshotDestination(destination);
         renameSync(stage, destination);
@@ -109,6 +85,37 @@ export async function migrate(source: string, destination: string) {
             }
         }
     }
+}
+
+// Читаем только зафиксированный автономный снимок, не профиль и не рабочий WAL.
+export async function migrate(source: string, destination: string) {
+    const started = Date.now();
+    source = resolve(source);
+    const before = assertSnapshotSource(source);
+    return publishSnapshot(destination, async stage => {
+        const sourceSha256 = await checksum(source);
+        const legacy = join(stage, "legacy.db"), archive = join(stage, "legacy-egress.db"), index = join(stage, "index.db");
+        await prepareSnapshot(source, legacy);
+        const verified = verifyLegacy(source, legacy);
+        const plans = convert(legacy, archive, index);
+        audit(archive, legacy, plans);
+        const after = assertSnapshotSource(source);
+        check(before.dev === after.dev && before.ino === after.ino && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs &&
+            sourceSha256 === await checksum(source), "исходный файл изменился");
+        const sum = (pick: (p: Projection) => number) => plans.reduce((n, p) => n + pick(p), 0);
+        check(sum(p => p.legacy) === verified.rows.messages && sum(p => p.blocks.size) === verified.rows.blocks,
+            "не все объекты учтены");
+        return {
+            format: "legacy-dsh-v1", sourceSha256, indexSha256: await checksum(index), legacySha256: await checksum(legacy),
+            archiveSha256: await checksum(archive), archiveBytes: statSync(archive).size,
+            indexBytes: statSync(index).size, legacyBytes: statSync(legacy).size, sessions: plans.length, verified,
+            snapshotMessages: sum(p => p.messages), retired: sum(p => p.retired),
+            outsideSnapshot: sum(p => p.legacy - p.retired - p.messages), originalActive: sum(p => p.originalActive),
+            withCoverage: sum(p => p.withCoverage), reconstructed: sum(p => p.reconstructed),
+            exactRefs: sum(p => p.exactRefs), ambiguousRefs: sum(p => p.ambiguousRefs), missingRefs: sum(p => p.missingRefs),
+            elapsedMs: Date.now() - started, maxRssKiB: process.resourceUsage().maxRSS,
+        };
+    });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

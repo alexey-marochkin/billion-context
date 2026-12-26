@@ -18,7 +18,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync, lstatSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
@@ -1074,7 +1074,7 @@ export class UnifiedStore {
         }
     }
 
-    private readSibling<T>(file: "legacy-egress.db" | "legacy.db", read: (archive: UnifiedStore) => T): T {
+    private readSibling<T>(file: "legacy-egress.db" | "legacy.db" | "recent-egress.db" | "recent.db", read: (archive: UnifiedStore) => T): T {
         const path = join(dirname(this.dbPath), file);
         const stat = lstatSync(path);
         if (!stat.isFile() || stat.nlink !== 1 || ["-wal", "-shm", "-journal"].some(s => existsSync(path + s))) {
@@ -1084,17 +1084,29 @@ export class UnifiedStore {
     }
 
     // У архива нет маршрута записи, истории для продолжения или выбираемого моделью пути.
-    readLegacyArchive<T>(read: (archive: UnifiedStore) => T): T | undefined {
-        const pair = this.getKv("legacy-dsh", "archive-v1");
-        if (typeof pair !== "string" || !/^[0-9a-f-]{36}$/.test(pair)) return;
-        return this.readSibling("legacy-egress.db", archive => {
+    readLegacyArchive<T>(read: (archive: UnifiedStore) => T, recent = false): T | undefined {
+        const pair = this.getKv("legacy-dsh", recent ? "recent-v1" : "archive-v1");
+        if (pair === undefined) return;
+        if (typeof pair !== "string" || !/^[0-9a-f-]{36}$/.test(pair)) throw new Error("Invalid legacy archive generation");
+        return this.readSibling(recent ? "recent-egress.db" : "legacy-egress.db", archive => {
             if (archive.getKv("legacy-dsh", "archive-v1") !== pair) throw new Error("Legacy archive generation mismatch");
             return read(archive);
         });
     }
 
+    // В одном чате DSH контрольные точки имеют независимые номера bN. Ищем только
+    // их служебный суффикс, без псевдонимов, веток других чатов и маршрутов субагентов.
+    legacyCheckpoints(base: string): string[] {
+        if (!/^(?:session-)?[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(base)) return [];
+        const prefix = `${base}:dsh-cp:`;
+        const rows = this.db.prepare(`SELECT json_extract(value_json,'$') AS sid FROM session_ext
+            WHERE key='legacy:source:v1' AND instr(json_extract(value_json,'$'),?)=1 ORDER BY sid`).all(prefix) as { sid: string }[];
+        return rows.map(row => row.sid).filter(sid => /^[a-zA-Z0-9_-]{1,128}$/.test(sid.slice(prefix.length)));
+    }
+
     readLegacyImage(sessionId: string, seq: number, hash: string): Buffer {
-        return this.readSibling("legacy.db", legacy => {
+        const recent = basename(this.dbPath) === "recent-egress.db";
+        return this.readSibling(recent ? "recent.db" : "legacy.db", legacy => {
             const row = legacy.db.prepare(`SELECT c.bytes FROM message_media m JOIN content c ON c.hash=m.media_hash
                 WHERE m.session_id=? AND m.seq=? AND m.media_hash=?`).get(sessionId, seq, hash) as { bytes: Uint8Array } | undefined;
             if (!row || sha256Hex(Buffer.from(row.bytes)) !== hash) throw new Error("Invalid legacy media link");

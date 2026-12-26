@@ -176,43 +176,54 @@ function hasRangeArgs(args: Record<string, unknown>): boolean {
     return start !== "" || end !== "";
 }
 
-// Только явно запрошенный архив своего чата. Ни sid, ни имя БД не принимаются из аргументов инструмента.
-function fromLegacy<T>(session: Session, read: (archive: UnifiedStore, id: string, sid: string) => T): T | undefined {
-    if (session.metadata.pluginAgent !== "dsh" || session.metadata.egressAuthority !== true) return;
+// Внешняя ссылка не содержит sid или пути. У каждого источника и каждой контрольной
+// точки свой стабильный префикс, даже если у них совпадают номера блоков и картинок.
+function visitLegacy(session: Session, read: (archive: UnifiedStore, id: string, sid: string, prefix: string) => void): boolean {
+    if (session.metadata.pluginAgent !== "dsh" || session.metadata.egressAuthority !== true) return false;
     const store = getStore().egressOpLogStore();
-    if (!store) return;
+    if (!store) return false;
     const base = session.id.replace(/^((?:session-)?[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}):dsh-cp:[a-zA-Z0-9_-]{1,128}$/, "$1");
-    return store.readLegacyArchive(archive => {
-        for (const sid of new Set([session.id, base])) {
+    let found = false;
+    for (const recent of [false, true]) store.readLegacyArchive(archive => {
+        const source = recent ? "legacy:recent:" : "legacy:";
+        for (const [i, sid] of [base, ...archive.legacyCheckpoints(base)].entries()) {
             const id = legacyArchiveId(sid);
-            if (archive.getSessionExt(id, "legacy:source:v1") === sid) return read(archive, id, sid);
+            if (archive.getSessionExt(id, "legacy:source:v1") !== sid) continue;
+            found = true;
+            read(archive, id, sid, i === 0 ? source : `${source}cp${i}:`);
         }
-    });
+    }, recent);
+    return found;
 }
 
 function legacyImage(session: Session, ref: string): ProxyToolResult {
-    return fromLegacy(session, (archive, id, sid) => {
+    const lines: string[] = [];
+    let bytes: Buffer | undefined;
+    const found = visitLegacy(session, (archive, id, sid, prefix) => {
+        if (ref !== "legacy:list" && !ref.startsWith(`${prefix}i`)) return;
         const map = archive.getSessionExt(id, "legacy:map:v1") as { media?: { seq: number; hash: string }[] };
         if (!Array.isArray(map?.media)) throw new Error("Missing legacy media index");
         if (ref === "legacy:list") {
-            const lines = map.media.map(({ seq }, i) => `legacy:i${i + 1} (legacy seq ${seq})`);
-            return toolOk(`[Legacy media: ${lines.length}]\n${lines.join("\n")}`);
+            map.media.forEach(({ seq }, i) => lines.push(`${prefix}i${i + 1} (legacy seq ${seq})`));
+            return;
         }
-        const match = /^legacy:i([1-9]\d*)$/.exec(ref);
+        const match = /^i([1-9]\d*)$/.exec(ref.slice(prefix.length));
         const item = match && map.media[Number(match[1]) - 1];
-        if (!item) return toolFail("[decompress FAILED: unknown legacy image; use legacy:list]");
-        const bytes = archive.readLegacyImage(sid, item.seq, item.hash);
-        const ext = bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) ? "png"
-            : bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? "jpg"
-            : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP" ? "webp"
-            : /^GIF8[79]a$/.test(bytes.toString("ascii", 0, 6)) ? "gif" : undefined;
-        if (!ext) return toolFail("[decompress FAILED: unsupported legacy image format]");
-        const path = join(tmpdir(), `acp-legacy-${randomUUID()}.${ext}`);
-        writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
-        trackedTempFiles.push({ path, mtimeMs: Date.now() });
-        reapTempFiles();
-        return toolOk(`[Restored legacy image ${ref}]\n${path}`);
-    }) ?? toolFail("[decompress FAILED: no legacy archive for this chat]");
+        if (item) bytes = archive.readLegacyImage(sid, item.seq, item.hash);
+    });
+    if (!found) return toolFail("[decompress FAILED: no legacy archive for this chat]");
+    if (ref === "legacy:list") return toolOk(`[Legacy media: ${lines.length}]\n${lines.join("\n")}`);
+    if (!bytes) return toolFail("[decompress FAILED: unknown legacy image; use legacy:list]");
+    const ext = bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) ? "png"
+        : bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? "jpg"
+        : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP" ? "webp"
+        : /^GIF8[79]a$/.test(bytes.toString("ascii", 0, 6)) ? "gif" : undefined;
+    if (!ext) return toolFail("[decompress FAILED: unsupported legacy image format]");
+    const path = join(tmpdir(), `acp-legacy-${randomUUID()}.${ext}`);
+    writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
+    trackedTempFiles.push({ path, mtimeMs: Date.now() });
+    reapTempFiles();
+    return toolOk(`[Restored legacy image ${ref}]\n${path}`);
 }
 
 function legacyView(snapshot: EgressBlockSnapshot, full: boolean): { text: string; count: number } {
@@ -250,8 +261,12 @@ export function resolveDecompress(
     }
     const blockId = rawBlockId.trim();
     if (blockId.startsWith("legacy:")) {
-        if (hasRangeArgs(args) || !/^legacy:b[1-9]\d*$/.test(blockId)) return toolFail("[decompress FAILED: use legacy:bN without message ranges]");
-        const snapshot = fromLegacy(ctx.session, (archive, id) => archive.readLegacyBlock(id, blockId.slice(7)));
+        const match = /^(legacy:(?:recent:)?(?:cp[1-9]\d*:)?)(b[1-9]\d*)$/.exec(blockId);
+        if (hasRangeArgs(args) || !match) return toolFail("[decompress FAILED: use an exact legacy block id without message ranges]");
+        let snapshot: EgressBlockSnapshot | undefined;
+        visitLegacy(ctx.session, (archive, id, _sid, prefix) => {
+            if (prefix === match[1]) snapshot = archive.readLegacyBlock(id, match[2]);
+        });
         if (!snapshot) return toolFail("[decompress FAILED: no such legacy block in this chat]");
         const full = args.full === true || args.full === "true";
         const view = legacyView(snapshot, full);
@@ -907,14 +922,17 @@ export function executeSearchContextTarget(
     const requested = typeof args.conversation_id === "string" ? args.conversation_id.trim() : "";
     if (ctx?.session.metadata.pluginAgent === "dsh" && typeof args.query === "string" && args.query.startsWith("legacy:")) {
         if (requested || sessionId !== ctx.session.id) return toolFail("[search_context FAILED: legacy search is limited to this chat]");
-        const blocks = fromLegacy(ctx.session, (archive, id) => archive.readLegacyBlocks(id));
-        if (!blocks) return toolFail("[search_context FAILED: no legacy archive for this chat]");
         const archive = createInitialState();
-        for (const [id, snap] of blocks) {
-            if (!snap.block || snap.block.blockId !== id) throw new Error("Invalid legacy block identity");
-            archive.blocks.push({ ...snap.block, blockId: `legacy:${id}` });
-        }
-        const originals = [...blocks].map(([id, snap]) => ({ blockId: `legacy:${id}`, text: stripAcpTags(legacyView(snap, true).text) }));
+        const originals: Array<{ blockId: string; text: string }> = [];
+        const found = visitLegacy(ctx.session, (store, key, _sid, prefix) => {
+            for (const [id, snap] of store.readLegacyBlocks(key)) {
+                if (!snap.block || snap.block.blockId !== id) throw new Error("Invalid legacy block identity");
+                const blockId = `${prefix}${id}`;
+                archive.blocks.push({ ...snap.block, blockId });
+                originals.push({ blockId, text: stripAcpTags(legacyView(snap, true).text) });
+            }
+        });
+        if (!found) return toolFail("[search_context FAILED: no legacy archive for this chat]");
         return executeSearchContext({ ...args, query: args.query.slice(7).trim() }, core, archive, undefined, undefined, () => originals);
     }
     // #1336: plan-aware re-ranking applies to OWN-session searches only —

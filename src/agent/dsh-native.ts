@@ -3422,12 +3422,13 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // rest on that shape).
         await maybeRecallBeforeSend(ctx, url, init);
         const scope = dispatchScope.getStore();
-        if (!scope?.hostSid || scope.hostSid === scope.sid) {
-            await maybeForkAdoptBeforeSend(ctx, init);
-        } else if (init && egressPlaneGateOn() && !hasFreshAnchor(ctx.agents.get?.(scope.hostSid)?.session, scope.sid)) {
-            // Полный первый запрос в новый журнал: старый якорь обрезал бы префикс ещё до загрузки контрольной точки.
+        const checkpoint = scope?.hostSid && scope.hostSid !== scope.sid ? scope : undefined;
+        if (!checkpoint) await maybeForkAdoptBeforeSend(ctx, init);
+        if (init?.body && scope?.purpose === undefined && egressPlaneGateOn()) {
+            // Проверяем до обрезки истории: не принимаем примеры из вывода команд за квитанции сжатия.
+            const inherited = !!checkpoint?.hostSid && !hasFreshAnchor(ctx.agents.get?.(checkpoint.hostSid)?.session, checkpoint.sid);
             const body = await parsedBodyOnce(init);
-            if (body && typeof body === "object" && dropInheritedAnchors(body as Record<string, unknown>)) {
+            if (body && typeof body === "object" && dropInheritedAnchors(body as Record<string, unknown>, inherited)) {
                 init.body = JSON.stringify(body);
                 const headers = new Headers(init.headers);
                 headers.delete("content-encoding");
