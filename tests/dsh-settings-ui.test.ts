@@ -1910,15 +1910,34 @@ test("#3693: the Context tab surfaces status-poll failures verbatim with a copy 
     m.runCleanups();
 });
 
-// #3862: the per-session Context tab (conversation.view slot). The tab does
-// NOT re-render the data natively (#3886 v1); it EMBEDS the web UI's own
-// session page (?embed=1 + #/session/<id>) so compression tree and ledger
-// stay in one place — the frame. Pins: the iframe appears only when the
-// embed pre-flight verdict is "ok" AND the status poll resolved a session
-// id; every other state shows its own honest notice, never an empty or
-// stale frame. The frame is bound to THIS conversation: with the host's
-// session id in props the poll is exact-id, and a fallback-resolved row from
-// a sibling/sub-agent conversation is refused instead of framed.
+test("DSH: ошибка чтения сжатия не выглядит как выключенный режим; повтор не меняет настройку", async () => {
+    let attempts = 0;
+    let writes = 0;
+    const m = await mountClient({
+        fetch: async (_url: string, opts?: { method?: string }) => {
+            if (opts?.method === "POST") writes++;
+            if (++attempts === 1) return { ok: false, status: 503 };
+            return { ok: true, json: async () => ({ sessionId: "chat", enabled: true }) };
+        },
+    }, "conversation.input.model.pane", { sessionId: "chat" }, { dictionary: "ru", active: "ru" });
+    try {
+        const label = (tree: unknown) => { const out: string[] = []; collectText(tree, out); return out.join(" "); };
+        assert.match(label(m.component()), /Проверяем/);
+        await tick();
+        const failed = m.component();
+        assert.match(label(failed), /Не удалось проверить/);
+        assert.doesNotMatch(label(failed), /Выключено/);
+        const retry = collectButtons(failed).find(b => label(b) === "Повторить");
+        assert.ok(retry);
+        (retry.props!.onClick as () => void)(); m.component(); await tick();
+        const ready = m.component();
+        assert.equal(collectButtons(ready)[0].props!["aria-checked"], "true");
+        assert.match(label(ready), /bili.*смене модели/);
+        assert.equal(attempts, 2);
+        assert.equal(writes, 0);
+    } finally { m.runCleanups(); }
+});
+
 test("DSH: вкладка выбирает новое поколение только своего чата, без fallback=latest", async () => {
     const origin = "http://127.0.0.1:8787";
     const key = "chat:dsh-cp:point2";
@@ -1941,6 +1960,15 @@ test("DSH: вкладка выбирает новое поколение тол�
     } finally { m.runCleanups(); }
 });
 
+// #3862: the per-session Context tab (conversation.view slot). The tab does
+// NOT re-render the data natively (#3886 v1); it EMBEDS the web UI's own
+// session page (?embed=1 + #/session/<id>) so compression tree and ledger
+// stay in one place — the frame. Pins: the iframe appears only when the
+// embed pre-flight verdict is "ok" AND the status poll resolved a session
+// id; every other state shows its own honest notice, never an empty or
+// stale frame. The frame is bound to THIS conversation: with the host's
+// session id in props the poll is exact-id, and a fallback-resolved row from
+// a sibling/sub-agent conversation is refused instead of framed.
 test("#3862: conversation.view Context tab embeds the web UI session page, polls at 10s, and degrades honestly", async () => {
     const SESSION_ID = "01a152ba-38b9-7611-950c-53b211f0dea6";
     const HOST_CONVERSATION_ID = "conv-dsh-main";

@@ -52,7 +52,7 @@
 // historical latest-session behaviour); while no session exists yet the tab
 // shows an honest hint instead of an empty frame.
 
-import { createElement, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createElement, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 type Language = "zh" | "en" | "ru";
 type Dict = Record<string, string>;
@@ -210,7 +210,7 @@ const MC_SWITCH_ATTR = "data-bili-gate-switch";
 // anybody else's nodes. Unknown host tokens fall back to neutral values.
 const MC_GATE_CSS = [
     `[${MC_ROW_ATTR}]:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.25))}`,
-    `[${MC_ROW_ATTR}]:focus-visible{outline:none;background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.25))}`,
+    `[${MC_ROW_ATTR}]:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,currentColor);outline-offset:-2px}`,
     `[${MC_SWITCH_ATTR}]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:2px}`,
 ].join("");
 const ensureGateStyle = (): void => {
@@ -307,41 +307,40 @@ function parseSessionGate(raw: unknown): SessionGate | undefined {
     return { sessionId, enabled: o.enabled };
 }
 
-/** The switch reflects THIS session's row; a snapshot for any other session
- *  (or no snapshot yet) reads as off rather than guessing. */
-function gateEnabledFor(gate: SessionGate | undefined, sessionId: string | undefined): boolean {
-    if (gate === undefined || sessionId === undefined) return false;
-    return gate.sessionId === sessionId.trim() && gate.enabled;
-}
-
-let sessionGateSnapshot: SessionGate | undefined;
-const sessionGateListeners = new Set<() => void>();
+const sessionGateListeners = new Set<(gate: SessionGate) => void>();
 
 function publishSessionGate(gate: SessionGate): void {
-    sessionGateSnapshot = gate;
-    for (const listener of sessionGateListeners) listener();
+    for (const listener of sessionGateListeners) listener(gate);
 }
 
-function subscribeSessionGate(listener: () => void): () => void {
-    sessionGateListeners.add(listener);
-    return () => { sessionGateListeners.delete(listener); };
-}
-
-async function readSessionGate(sessionId: string): Promise<SessionGate> {
-    const res = await fetch(`${SESSION_GATE_PATH}?sessionId=${encodeURIComponent(sessionId)}`);
+async function readSessionGate(sessionId: string, signal: AbortSignal): Promise<SessionGate> {
+    const res = await fetch(`${SESSION_GATE_PATH}?sessionId=${encodeURIComponent(sessionId)}`, { signal });
     if (res.ok !== true) throw new Error(`HTTP ${typeof res.status === "number" ? res.status : "?"}`);
     const gate = parseSessionGate(await res.json());
     if (gate === undefined || gate.sessionId !== sessionId.trim()) throw new Error("unexpected session-gate body");
     return gate;
 }
 
-async function refreshSessionGate(sessionId: string | undefined): Promise<void> {
-    if (sessionId === undefined) return;
-    try {
-        publishSessionGate(await readSessionGate(sessionId));
-    } catch {
-        // Keep the last known gate when the host route is unreachable.
-    }
+// Неизвестный режим не означает «выключено». Запись из соседнего представления отменяет устаревшее чтение.
+function useSessionGate(sessionId: string | undefined) {
+    const [value, setValue] = useState<{ sessionId: string; enabled?: boolean } | undefined>(undefined);
+    const [attempt, setAttempt] = useState(0);
+    useEffect(() => {
+        if (!sessionId) return;
+        const ctrl = new AbortController();
+        const receive = (gate: SessionGate) => {
+            if (gate.sessionId === sessionId) { ctrl.abort(); setValue(gate); }
+        };
+        sessionGateListeners.add(receive);
+        void readSessionGate(sessionId, ctrl.signal).then(
+            gate => { if (!ctrl.signal.aborted) setValue(gate); },
+            () => { if (!ctrl.signal.aborted) setValue({ sessionId }); },
+        );
+        return () => { ctrl.abort(); sessionGateListeners.delete(receive); };
+    }, [sessionId, attempt]);
+    const current = value?.sessionId === sessionId ? value : undefined;
+    return { enabled: current?.enabled, failed: !sessionId || (current !== undefined && current.enabled === undefined),
+        retry: () => { setValue(undefined); setAttempt(n => n + 1); } };
 }
 
 async function writeSessionGate(sessionId: string, enabled: boolean): Promise<SessionGate> {
@@ -815,8 +814,8 @@ const zh: Dict = {
     "tab_updates": "版本",
     "tab_blog": "博客",
     "tab_ctx": "上下文",
-    "ctx_waiting": "等待首个模型请求…",
-    "ctx_nodata": "暂无上下文数据——完成一次模型请求后自动刷新。",
+    "ctx_waiting": "等待首个模型请求… Antigravity ACP 不一定经过代理，不影响自动切换。",
+    "ctx_nodata": "暂无上下文数据。Antigravity ACP 可能没有代理快照，自动切换不需要快照。",
     "ctx_refresh": "刷新",
     "upstreams_label": "bili 上游状态",
     "upstreams_down_one": "1 个上游不可用",
@@ -829,7 +828,10 @@ const zh: Dict = {
     "mc_title": "百万上下文",
     "mc_state_on": "已开启",
     "mc_state_off": "未开启",
-    "mc_desc": "关闭后本会话直连上游；默认对所有会话启用。",
+    "mc_desc": "bili 默认启用。切换模型后发送消息时自动检查上下文。关闭后本会话直连上游。",
+    "mc_checking": "检查中…",
+    "mc_unavailable": "无法检查压缩状态",
+    "mc_retry": "重试",
     "mc_switch_on": "开启",
     "mc_switch_off": "关闭",
     "mc_switch_label": "百万上下文开关",
@@ -853,8 +855,8 @@ const en: Dict = {
     "tab_updates": "Versions",
     "tab_blog": "Blog",
     "tab_ctx": "Context",
-    "ctx_waiting": "Waiting for the first model request…",
-    "ctx_nodata": "No context data yet — refreshes automatically after the first model request.",
+    "ctx_waiting": "Waiting for a proxied request. Antigravity ACP may not use this proxy.",
+    "ctx_nodata": "No proxy snapshot. Automatic model switching also works without one, including with Antigravity ACP.",
     "ctx_refresh": "Refresh",
     "upstreams_label": "bili upstream status",
     "upstreams_down_one": "1 upstream unavailable",
@@ -867,7 +869,10 @@ const en: Dict = {
     "mc_title": "Million context",
     "mc_state_on": "On",
     "mc_state_off": "Off",
-    "mc_desc": "When off, this session talks to the upstream directly; on by default for all sessions.",
+    "mc_desc": "By default, bili checks the context when you send a message after switching models. Turn it off to use the provider directly for this chat.",
+    "mc_checking": "Checking…",
+    "mc_unavailable": "Could not check compression",
+    "mc_retry": "Retry",
     "mc_switch_on": "On",
     "mc_switch_off": "Off",
     "mc_switch_label": "Million context",
@@ -891,8 +896,8 @@ const ru: Dict = {
     "tab_updates": "Обновления",
     "tab_blog": "Блог",
     "tab_ctx": "Контекст",
-    "ctx_waiting": "Ожидание первого запроса к модели…",
-    "ctx_nodata": "Данных о контексте пока нет. Они появятся после первого запроса к модели.",
+    "ctx_waiting": "Пока нет запроса через прокси. Antigravity ACP может работать без него.",
+    "ctx_nodata": "Нет снимка прокси. Для автоматической смены модели он не нужен, в том числе при работе через Antigravity ACP.",
     "ctx_refresh": "Обновить",
     "upstreams_label": "Состояние подключения bili к серверам провайдеров",
     "upstreams_down_one": "Сервер провайдера недоступен",
@@ -905,7 +910,10 @@ const ru: Dict = {
     "mc_title": "Сжатие контекста",
     "mc_state_on": "Вкл.",
     "mc_state_off": "Выкл.",
-    "mc_desc": "По умолчанию сжатие включено во всех сеансах. Если его выключить, запросы этого сеанса пойдут напрямую к провайдеру.",
+    "mc_desc": "По умолчанию bili проверяет контекст при смене модели, когда вы отправляете сообщение. Если выключить сжатие, запросы этого чата пойдут напрямую к провайдеру.",
+    "mc_checking": "Проверяем…",
+    "mc_unavailable": "Не удалось проверить сжатие",
+    "mc_retry": "Повторить",
     "mc_switch_on": "Включено",
     "mc_switch_off": "Выключено",
     "mc_switch_label": "Сжатие контекста в этом сеансе",
@@ -1520,12 +1528,8 @@ export function apply(ctx: ClientContext): void {
         const own = props ?? {};
         const sessionId = typeof own.sessionId === "string" && own.sessionId.length > 0 ? own.sessionId : undefined;
         const openPane = own.openPane;
-        const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
-        useEffect(() => {
-            ensureGateStyle();
-            void refreshSessionGate(sessionId);
-        }, [sessionId]);
-        const enabled = gateEnabledFor(gate, sessionId);
+        const { enabled, failed } = useSessionGate(sessionId);
+        useEffect(ensureGateStyle, []);
         return createElement(
             "button",
             {
@@ -1541,7 +1545,7 @@ export function apply(ctx: ClientContext): void {
                 style: MC_ROW_STYLE,
             },
             createElement("span", { style: MC_ROW_LABEL_STYLE }, t("mc_row")),
-            createElement("span", { style: MC_ROW_VALUE_STYLE }, t(enabled ? "mc_state_on" : "mc_state_off")),
+            createElement("span", { style: MC_ROW_VALUE_STYLE }, t(failed ? "mc_unavailable" : enabled === undefined ? "mc_checking" : enabled ? "mc_state_on" : "mc_state_off")),
             createElement("span", { "aria-hidden": "true", style: MC_ROW_CHEVRON_STYLE }, "\u203a"),
         );
     };
@@ -1556,7 +1560,7 @@ export function apply(ctx: ClientContext): void {
         const ownId = typeof own.sessionId === "string" && own.sessionId.length > 0 ? own.sessionId : undefined;
         const sessionId = injectedId ?? ownId;
         const reportFailure = own.reportFailure;
-        const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
+        const { enabled, failed, retry } = useSessionGate(sessionId);
         const [pending, setPending] = useState(false);
         const [error, setError] = useState<string | undefined>(undefined);
         const switchRef = useRef<{ focus?: () => void } | null>(null);
@@ -1564,9 +1568,10 @@ export function apply(ctx: ClientContext): void {
             ensureGateStyle();
             const node = switchRef.current;
             if (node !== null && typeof node.focus === "function") node.focus();
-            void refreshSessionGate(sessionId);
-        }, [sessionId]);
-        const enabled = gateEnabledFor(gate, sessionId);
+        }, [sessionId, enabled === undefined]);
+        if (enabled === undefined) return createElement("div", { style: MC_PANE_ROW_STYLE },
+            createElement("span", { role: failed ? "alert" : "status" }, t(failed ? "mc_unavailable" : "mc_checking")),
+            failed && sessionId ? createElement("button", { type: "button", autoFocus: true, onClick: retry, style: ACTION_BTN_STYLE }, t("mc_retry")) : null);
         const toggle = (): void => {
             if (pending || sessionId === undefined) return;
             const next = !enabled;
@@ -1602,7 +1607,7 @@ export function apply(ctx: ClientContext): void {
                         "aria-label": t("mc_switch_label"),
                         "aria-busy": pending ? "true" : undefined,
                         [MC_SWITCH_ATTR]: "",
-                        disabled: own.locked === true,
+                        disabled: own.locked === true || pending,
                         onClick: toggle,
                         style: mcSwitchStyle(enabled, pending),
                     },
@@ -1625,18 +1630,17 @@ export function apply(ctx: ClientContext): void {
         const reportFailure = own.reportFailure;
         const seatRef = useRef<UsageElement | null>(null);
         const controls = useRef<{ label: UsageElement; value: UsageElement; sync: () => void } | null>(null);
-        const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
+        const { enabled, failed } = useSessionGate(sessionId);
         const [pending, setPending] = useState(false);
         const [error, setError] = useState<string | undefined>(undefined);
         const [usage, setUsage] = useState<string | undefined>(undefined);
-        const enabled = gateEnabledFor(gate, sessionId);
         // Live refs so the MutationObserver callback (re-created on every render)
         // always reads current state without re-subscribing the observer.
-        const live = useRef({ sessionId, enabled, usage, pending, error });
-        live.current = { sessionId, enabled, usage, pending, error };
+        const live = useRef({ sessionId, enabled, failed, usage, pending, error });
+        live.current = { sessionId, enabled, failed, usage, pending, error };
         const toggle = (): void => {
             const sid = live.current.sessionId;
-            if (live.current.pending || sid === undefined) return;
+            if (live.current.pending || sid === undefined || live.current.enabled === undefined) return;
             const next = !live.current.enabled;
             setPending(true);
             setError(undefined);
@@ -1681,15 +1685,15 @@ export function apply(ctx: ClientContext): void {
             value.appendChild(reading);
             let err: UsageElement | undefined;
             const sync = (): void => {
-                const { enabled, pending, usage, error } = live.current;
+                const { enabled, failed, pending, usage, error } = live.current;
                 const title = t("mc_row");
-                const text = enabled ? (usage ?? "…") : t("mc_state_off");
+                const text = failed ? t("mc_unavailable") : enabled === undefined ? t("mc_checking") : enabled ? (usage ?? t("mc_state_on")) : t("mc_state_off");
                 if (label.textContent !== title) label.textContent = title;
                 if (reading.textContent !== text) reading.textContent = text;
-                sw.setAttribute("aria-checked", String(enabled));
+                sw.setAttribute("aria-checked", String(enabled === true));
                 sw.setAttribute("aria-label", t("mc_switch_label"));
-                sw.checked = enabled;
-                sw.disabled = pending;
+                sw.checked = enabled === true;
+                sw.disabled = pending || enabled === undefined;
                 if (error === undefined) {
                     if (err) err.parentElement?.removeChild(err);
                     err = undefined;
@@ -1711,7 +1715,6 @@ export function apply(ctx: ClientContext): void {
         useEffect(() => {
             ensureUsageStyle();
             if (sessionId === undefined) return;
-            void refreshSessionGate(sessionId);
             const Ctor = usageObserverCtor();
             const doc = usageBrowser();
             if (Ctor === undefined || doc === undefined) return detach;
