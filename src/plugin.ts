@@ -2992,6 +2992,15 @@ export async function handlePluginTool(
         }));
         return;
     }
+    // У архива нет автоматического выбора по свидетелю, последнему чату или
+    // совпавшему toolCallId. Используем только явный маршрут нативного хоста.
+    const archiveRead = (tool === "decompress" && [bodyArgs.blockId, bodyArgs.imageRef].some(
+        value => typeof value === "string" && value.trim().startsWith("legacy:"))) ||
+        (tool === "search_context" && typeof bodyArgs.query === "string" && bodyArgs.query.startsWith("legacy:"));
+    if (archiveRead && (!nativeCaller || !conversationId || session.id !== conversationId || session.metadata.pluginAgent !== "dsh"
+        || (toolUseLaneId !== undefined && toolUseLaneId !== conversationId))) {
+        return forkReply(res, 403, { ok: false, code: "LEGACY_SESSION_MISMATCH", error: "Legacy access requires the current native DSH session" });
+    }
     // Absorb/rules enablement is per-session (last resolved config), so the
     // gate needs the session — it runs after the lookup above.
     if (!isProxyToolFor(tool, session, deps.config)) {
@@ -3066,6 +3075,8 @@ export async function handlePluginTool(
                 // permanent drift against the client's unchanged history
                 // (same split as the relay loop ctx).
                 compressMessages: (() => {
+                    // Доступ к архиву не использует и не загружает живой журнал.
+                    if (archiveRead) return [];
                     // #8841: on an egress session the remembered raw window
                     // (mem.original = the swap result) carries PRE-RECORD ids for
                     // the messages that joined the conversation after the last
@@ -3119,7 +3130,7 @@ export async function handlePluginTool(
             }, callId, undefined, deps.signal);
             const creditDelta = (session.stats.compressCreditTokens ?? 0) - creditBefore;
             // The string tool protocol has distinct success headers for whole/derived restores.
-            const restored = tool === "decompress" && (/^\[Block [^\n]+ content /.test(toolResult.text) || /^\[decompress [^\n]+: restored \d+ item\(s\)/.test(toolResult.text));
+            const restored = !archiveRead && tool === "decompress" && (/^\[Block [^\n]+ content /.test(toolResult.text) || /^\[decompress [^\n]+: restored \d+ item\(s\)/.test(toolResult.text));
             if (before && (creditDelta !== 0 || session.lastCompress !== compressBefore || restored)) {
                 // Credit was already applied to lastInputTokens by the tool; do not net it twice.
                 const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) : 0;
@@ -3205,6 +3216,7 @@ export async function handlePluginTool(
         });
     } catch (err) {
         releaseInFlight(session);
+        if (archiveRead) return forkReply(res, 500, { ok: false, code: "LEGACY_READ_FAILED", error: "Legacy archive read failed; verify the migration report" });
         deps.log("warn", `[${session.id}] [plugin] tool ${tool} threw: ${String(err)}`);
         res.writeHead(500, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: String(err) }));
@@ -3220,7 +3232,7 @@ export async function handlePluginTool(
     if (typeof session.metadata.pluginAgent !== "string") {
         session.metadata.pluginAgent = "mcp";
     }
-    markDirty(session);
+    if (!archiveRead) markDirty(session);
     deps.log("info", `[${session.id}] [plugin] tool ${tool} executed via plugin (routed by ${routedBy}, #1685) (${result.text.length} chars, outcome=${result.outcome ?? "n/a"}${result.reason ? `, reason=${result.reason}` : ""})`);
     // Same deep link on the /acp-cache display surfaces: clients wrap this text in
     // [acp-cache]/[/acp-cache] markers and strip it from model context by marker

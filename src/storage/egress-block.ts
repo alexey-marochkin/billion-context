@@ -65,6 +65,7 @@
  * same discipline as the message log).
  */
 
+import { createHash } from "node:crypto";
 import type { SqliteDatabase } from "./driver.js";
 import { EGRESS_H_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressStateCorruptError, rebuildEgressStateFromFlow, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
@@ -79,10 +80,16 @@ import type { CompressionState, CompressionBlock, CoverageRange } from "acp-kern
  *  kernel contract #4797 (refs.ts) requires to survive — clearing it re-arms
  *  restampRefsToLedger on every restart. */
 export const KSTATE_CONSTANTS_KEY = "kstate:constants";
+
 export const KSTATE_SESSION_CONSTANTS = [
     "nudge", "stats", "terminalStreak", "nextRuleId", "timestampsHighWaterRefSeq",
     "refLedgerAligned",
 ] as const;
+
+// Идентичность архива не наследует адрес живой ветки или её номера сообщений.
+export function legacyArchiveId(sessionId: string): string {
+    return `legacy-dsh:${createHash("sha256").update(sessionId).digest("hex")}`;
+}
 
 /** #9151: the retired sets dropped from egress-on persistence. On an egress-on
  *  session these are either force-disabled features (absorbed, rules) or
@@ -798,14 +805,18 @@ export function egressBlockAppendBody(
     }
     const firstOpSeq = blockNextSeq(db, sessionId);
     const wm = flowWatermark(db, sessionId);
+    // Плотность уже проверена в egressBlockView. Удаление немедленно закрывает
+    // разрыв, поэтому следующий pos известен без повторного MAX по всей сессии.
+    let nextPos = current.size;
+    const insertFlow = db.prepare(INSERT_BLOCK_FLOW);
+    const insertState = db.prepare(INSERT_BLOCK_STATE);
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
         const opSeq = firstOpSeq + i;
         const payload = JSON.stringify(op.snapshot);
-        db.prepare(INSERT_BLOCK_FLOW).run(sessionId, opSeq, wm, op.type, op.blockId, payload, kstateJson, nowMs);
+        insertFlow.run(sessionId, opSeq, wm, op.type, op.blockId, payload, kstateJson, nowMs);
         if (op.type === "I") {
-            const pos = (db.prepare("SELECT COALESCE(MAX(pos), -1) AS p FROM egress_block_state WHERE session_id = ?").get(sessionId) as { p: number }).p + 1;
-            db.prepare(INSERT_BLOCK_STATE).run(sessionId, op.blockId, pos, opSeq, wm, payload, kstateJson, nowMs);
+            insertState.run(sessionId, op.blockId, nextPos++, opSeq, wm, payload, kstateJson, nowMs);
         } else if (op.type === "U") {
             db.prepare(UPDATE_BLOCK_STATE).run(opSeq, wm, payload, kstateJson, nowMs, sessionId, op.blockId);
         } else {
@@ -814,6 +825,7 @@ export function egressBlockAppendBody(
                 .get(sessionId, op.blockId) as { pos: number } | undefined;
             if (p === undefined) throw new EgressBlockCorruptError(sessionId, `state apply: delete target ${op.blockId} missing`);
             db.prepare(DELETE_BLOCK_STATE).run(sessionId, op.blockId);
+            nextPos--;
             // close the pos gap: the rows behind the deleted one shift up
             // by one (the state view is dense by construction)
             db.prepare("UPDATE egress_block_state SET pos = pos - 1 WHERE session_id = ? AND pos > ?").run(sessionId, p.pos);
@@ -838,10 +850,17 @@ export function egressBlockAppendBody(
  *  the save path asks for it every turn even when nothing changed).
  *  Memoize per session and revalidate with the cheap pair read. The Map is
  *  shared: callers must treat it as READ-ONLY. */
-const blockViewCache = new Map<string, { count: number; opSeq: number; view: Map<string, EgressBlockSnapshot> }>();
+// Одинаковые sid и номера операций на двух снимках не доказывают равенство блоков.
+type BlockCache = Map<string, { count: number; opSeq: number; view: Map<string, EgressBlockSnapshot> }>;
+const blockViewCaches = new WeakMap<SqliteDatabase, BlockCache>();
 const BLOCK_VIEW_CACHE_MAX = 64;
 
 export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<string, EgressBlockSnapshot> {
+    let blockViewCache = blockViewCaches.get(db);
+    if (!blockViewCache) {
+        blockViewCache = new Map();
+        blockViewCaches.set(db, blockViewCache);
+    }
     const stamp = db
         .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(op_seq), -1) AS m FROM egress_block_state WHERE session_id = ?")
         .get(sessionId) as { c: number; m: number };

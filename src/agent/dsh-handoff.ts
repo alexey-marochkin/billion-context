@@ -250,7 +250,7 @@ function engineFor(ctx: Host, agent: Step["agent"]) {
 
 // Автоматическая проверка ДО фиксации нового заголовка; после ошибки провайдера — только одна доказуемо меньшая попытка.
 export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary, overrides: WeakMap<object, Route>, log: Job["log"],
-    enabled: (sid: string) => Promise<boolean>) {
+    enabled: (sid: string) => Promise<boolean>, coldReplay?: () => boolean) {
     const checked = new WeakMap<object, AbortSignal>();
     const recovered = new WeakMap<object, string>();
     const seen = new WeakSet<object>();
@@ -292,7 +292,14 @@ export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary
         const messages = before.nodes.map(n => session.deriveEventMessage(session.eventAt(n.seq)));
         const last = messages.findLast(m => m?.role === "assistant")?.source;
         const retrySwitch = last?.provider && (last.provider !== target.provider || last.model !== target.model);
-        if (!overflow && !changed && !retrySwitch && !(lastWindow && lastWindow > cap) && !acp) return false;
+        // После миграции у старого чата ещё нет живого журнала. Даже при той же
+        // модели первый запрос будет полным и должен пройти проверку бюджета.
+        if (!overflow && !changed && !retrySwitch && !(lastWindow && lastWindow > cap) && !acp) {
+            if (!firstStep || !coldReplay?.()) return false;
+            // Повторно открытый чат с выданным якорем продолжит инкрементальную отправку.
+            if (messages.some(m => (m?.role === "assistant" || m?.role === "tool") &&
+                m.content.some(c => c.type === "text" && c.text?.match(anchor)))) return false;
+        }
         if (!await enabled(session.id)) return false;
         signal.throwIfAborted();
         if (!engine?.compactRegion) throw new Error("Нет службы сжатия в текущем пресете. Полностью перезапустите DSH.");

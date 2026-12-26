@@ -2122,7 +2122,7 @@ function dshCommandLocale(ctx: PluginContext): () => boolean {
 function registerDshCompaction(ctx: PluginContext, russian: () => boolean): void {
     const overrides = new WeakMap<object, DshRoute>();
     const checked = registerHandoff(ctx, routeInfo, summarizeDshChunk, overrides, persistClientEvent,
-        sid => readSessionGateRemote(sid).catch(() => gateAllowsSession(sid)));
+        sid => readSessionGateRemote(sid).catch(() => gateAllowsSession(sid)), egressPlaneGateOn);
     ctx.on?.("llm/models-updated", clearModelWindows);
     ctx.on?.("agent/request", async (raw: unknown, next: () => unknown) => {
         const config = await next() as DshRoute & { maxTokens?: number };

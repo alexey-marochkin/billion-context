@@ -17,7 +17,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
+import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync, lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
 import { sessionsDir } from "../paths.js";
@@ -1060,6 +1060,71 @@ export class UnifiedStore {
     /** Keep paged reads on one generation without taking the writer lock. */
     readSnapshot<T>(read: () => T): T {
         return this.db.readTransaction(read);
+    }
+
+    // Автономный снимок после проверки схемы: без миграций, WAL-checkpoint, lock и фоновых задач.
+    static readStandalone<T>(path: string, read: (reader: UnifiedStore) => T): T {
+        const { db, engine, source } = openSqliteDatabase(path, "node:sqlite", { readOnly: true });
+        try {
+            db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON");
+            const reader = new UnifiedStore(db, engine, source, null, null, path);
+            return db.readTransaction(() => read(reader));
+        } finally {
+            db.close();
+        }
+    }
+
+    private readSibling<T>(file: "legacy-egress.db" | "legacy.db", read: (archive: UnifiedStore) => T): T {
+        const path = join(dirname(this.dbPath), file);
+        const stat = lstatSync(path);
+        if (!stat.isFile() || stat.nlink !== 1 || ["-wal", "-shm", "-journal"].some(s => existsSync(path + s))) {
+            throw new Error("Invalid legacy archive file");
+        }
+        return UnifiedStore.readStandalone(path, read);
+    }
+
+    // У архива нет маршрута записи, истории для продолжения или выбираемого моделью пути.
+    readLegacyArchive<T>(read: (archive: UnifiedStore) => T): T | undefined {
+        const pair = this.getKv("legacy-dsh", "archive-v1");
+        if (typeof pair !== "string" || !/^[0-9a-f-]{36}$/.test(pair)) return;
+        return this.readSibling("legacy-egress.db", archive => {
+            if (archive.getKv("legacy-dsh", "archive-v1") !== pair) throw new Error("Legacy archive generation mismatch");
+            return read(archive);
+        });
+    }
+
+    readLegacyImage(sessionId: string, seq: number, hash: string): Buffer {
+        return this.readSibling("legacy.db", legacy => {
+            const row = legacy.db.prepare(`SELECT c.bytes FROM message_media m JOIN content c ON c.hash=m.media_hash
+                WHERE m.session_id=? AND m.seq=? AND m.media_hash=?`).get(sessionId, seq, hash) as { bytes: Uint8Array } | undefined;
+            if (!row || sha256Hex(Buffer.from(row.bytes)) !== hash) throw new Error("Invalid legacy media link");
+            const encoded = Buffer.from(row.bytes).toString("utf8");
+            const bytes = Buffer.from(encoded, "base64");
+            if (!bytes.length || bytes.toString("base64") !== encoded) throw new Error("Invalid legacy media bytes");
+            return bytes;
+        });
+    }
+
+    // Для восстановления одного блока не загружаем все оригиналы большого чата.
+    readLegacyBlock(id: string, bid: string): EgressBlockSnapshot | undefined {
+        const row = this.db.prepare(`SELECT s.payload FROM egress_block_state s JOIN egress_block_flow f
+            ON f.session_id=s.session_id AND f.op_seq=s.op_seq AND f.block_id=s.block_id AND f.row_type='I'
+            WHERE s.session_id=? AND s.block_id=? AND s.payload=f.payload`).get(id, bid) as { payload: string } | undefined;
+        if (!row) return;
+        const snapshot = JSON.parse(row.payload) as EgressBlockSnapshot;
+        if (snapshot?.block?.blockId !== bid || snapshot.active !== false) throw new Error("Invalid legacy snapshot");
+        return snapshot;
+    }
+
+    readLegacyBlocks(id: string): Map<string, EgressBlockSnapshot> {
+        const ids = this.db.prepare("SELECT block_id FROM egress_block_flow WHERE session_id=? ORDER BY op_seq").all(id) as { block_id: string }[];
+        const blocks = new Map<string, EgressBlockSnapshot>();
+        for (const { block_id } of ids) {
+            const snap = this.readLegacyBlock(id, block_id);
+            if (!snap || blocks.has(block_id)) throw new Error("Legacy archive block mismatch");
+            blocks.set(block_id, snap);
+        }
+        return blocks;
     }
 
     /** Async callers need a separate connection: an await must not let a

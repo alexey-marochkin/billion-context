@@ -89,6 +89,33 @@ test("DSH: после перезапуска проверяем тот же ACP 
     assert.equal(runs, 1);
 });
 
+test("DSH: холодный полный повтор при той же модели проходит проверку, тёплый не сжимается повторно", async () => {
+    const target = { provider: "chatgpt-codex", model: "astra" };
+    const messages = [old, { role: "assistant", content: [text("вывод")] }, latest];
+    const nodes = messages.map((_, seq) => ({ seq, tokens: 420000 }));
+    const events = new Map<string, (raw: unknown, next: () => unknown) => unknown>();
+    let runs = 0, egress = false;
+    const session = { id: "cold", requestHeader: () => ({ config: target }), deriveEventMessage: (seq: number) => messages[seq],
+        eventAt: (seq: number) => seq, surface: { replaceGeneration: 0 } };
+    const meter = { measure: () => ({ nodes, totalTokens: session.surface.replaceGeneration ? 420000 : 1260000 }), estimateMessage: () => 1 };
+    const engine = { compactRegion: () => { runs++; session.surface.replaceGeneration++; } };
+    registerHandoff({ get: key => key === "tokenMeter" ? meter : key === "compaction" ? engine : undefined,
+        on: (name, fn) => { events.set(name, fn); } }, async () => ({ contextWindow: 1000000, maxOutput: 128000 }),
+        async () => "test", new WeakMap(), () => {}, async sid => sid === session.id, () => egress);
+    const step = (s = session) => events.get("agent/pre-step")!({ agent: { session: s }, modelSelection: target, step: 1,
+        signal: new AbortController().signal }, () => ({ kind: "enter", messages: [user("новый ввод")] }));
+    await step({ ...session });
+    assert.equal(runs, 0, "старое хранилище не требует сброса");
+    egress = true;
+    await step({ ...session, deriveEventMessage: (seq: number) => seq !== 1 ? messages[seq] :
+        { role: "assistant", content: [text('ответ\x3cbili-anchor rid="45"\x3e\x3c/bili-anchor\x3e')] } });
+    assert.equal(runs, 0, "для продолжения с якорем не нужна новая контрольная точка");
+    await step();
+    assert.equal(runs, 1);
+    await step();
+    assert.equal(runs, 1);
+});
+
 test("DSH: разрез UTF-8 восстанавливает исходное содержимое и не превышает байтовый бюджет", () => {
     const input = "абвг🧑‍💻終".repeat(20000);
     const blocks = splitBytes(input, 134000);

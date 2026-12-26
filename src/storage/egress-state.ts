@@ -442,7 +442,8 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             // `at < -1` test could never fire and a missing anchor inserted
             // the row at index 0 in silence. (after: 0 = the sentinel system
             // row — a live anchor like any other, 2026-11-29.)
-            const at = op.after === null ? -1 : idxOf(op.after);
+            // Последовательный импорт и полный replay не должны заново обходить весь префикс.
+            const at = op.after === null ? -1 : view.at(-1)?.rid === op.after ? view.length - 1 : idxOf(op.after);
             if (at === -1 && op.after !== null) throw new EgressStateCorruptError(sessionId, `insert anchor rid ${op.after} missing`);
             liveRids.add(op.rid);
             const entry: EgressViewRow = { rid: op.rid, msgid: op.msgid, tokens: op.tokens, type: op.typeTag, bytes: op.bytes, direction: op.direction ?? "req" };
@@ -1120,8 +1121,8 @@ function flowTypeOf(op: EgressOp, db: SqliteDatabase, sessionId: string): string
     return null;
 }
 
-function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowType: EgressOpType, rid: number | null, msgid: string | null, partNum: number | null, type: string | null, direction: string | null, payload: string, bytes: string | null, nowMs: number): void {
-    db.prepare(INSERT_FLOW).run(sessionId, opSeq, rowType, rid, msgid, partNum, type, direction, payload, bytes, nowMs);
+function writeFlowRow(insert: ReturnType<SqliteDatabase["prepare"]>, sessionId: string, opSeq: number, rowType: EgressOpType, rid: number | null, msgid: string | null, partNum: number | null, type: string | null, direction: string | null, payload: string, bytes: string | null, nowMs: number): void {
+    insert.run(sessionId, opSeq, rowType, rid, msgid, partNum, type, direction, payload, bytes, nowMs);
 }
 
 /** #8949: the BIRTH (I) op's payload — the verbatim op metadata that BOTH
@@ -1139,6 +1140,7 @@ function insertOpPayload(op: Extract<EgressOp, { type: "I" }>): string {
  * messages are never numbered here any more, 2026-11-28). The caller has
  * already validated the batch against the log as it is. */
 function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], firstOpSeq: number, nowMs: number): void {
+    const insert = db.prepare(INSERT_FLOW);
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
         // 2026-12-09 owner ruling + 2026-12-10 amendment (server-issued
@@ -1174,13 +1176,13 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         }
         const opSeq = firstOpSeq + i;
         if (op.type === "I") {
-            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, flowTypeOf(op, db, sessionId), op.direction ?? "req", insertOpPayload(op), op.bytes, nowMs);
+            writeFlowRow(insert, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, flowTypeOf(op, db, sessionId), op.direction ?? "req", insertOpPayload(op), op.bytes, nowMs);
         } else if (op.type === "D") {
             // 2026-11-27: the range endpoints are RIDS (self-issued, never
             // re-issued) — the msgid never indexes the log again.
             // #8774: a D range may mix directions, so the delete op itself
             // carries NULL — the direction history lives on the I rows.
-            writeFlowRow(db, sessionId, opSeq, "D", null, null, null, flowTypeOf(op, db, sessionId), null, JSON.stringify({ start: op.start, end: op.end }), null, nowMs);
+            writeFlowRow(insert, sessionId, opSeq, "D", null, null, null, flowTypeOf(op, db, sessionId), null, JSON.stringify({ start: op.start, end: op.end }), null, nowMs);
         } else {
             const payload: Record<string, unknown> = { role: op.role };
             if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
@@ -1189,7 +1191,7 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
             // are written only on I rows. #8774: a U also never changes a
             // row's direction — the flow U row records the live row's
             // direction so the flow stays self-describing.
-            writeFlowRow(db, sessionId, opSeq, "U", op.rid, null, null, flowTypeOf(op, db, sessionId), storedFlowDirection(db, sessionId, op.rid), JSON.stringify(payload), op.bytes, nowMs);
+            writeFlowRow(insert, sessionId, opSeq, "U", op.rid, null, null, flowTypeOf(op, db, sessionId), storedFlowDirection(db, sessionId, op.rid), JSON.stringify(payload), op.bytes, nowMs);
         }
     }
 }
@@ -1272,11 +1274,13 @@ function assertStateTwinOfFlow(db: SqliteDatabase, sessionId: string): void {
     // newest U applied to it). (Correlated subquery on purpose: a bare
     // aggregate over the join would emit one NULL-rid "empty aggregate"
     // row for a session with NO rows — a phantom the old check tripped on.)
+    // FILTER сохраняет проверку I/U, но не даёт оптимизатору MAX пройти весь
+    // журнал в обратном порядке для каждого rid вместо поиска по (session_id, rid).
     const seqPairs = db
         .prepare(
             `SELECT s.rid, s.op_seq AS so,
-                    COALESCE((SELECT MAX(f2.op_seq) FROM egress_flow f2
-                               WHERE f2.session_id = s.session_id AND f2.rid = s.rid AND f2.row_type IN ('I','U')), 0) AS fo
+                    COALESCE((SELECT MAX(f2.op_seq) FILTER (WHERE f2.row_type IN ('I','U')) FROM egress_flow f2
+                               WHERE f2.session_id = s.session_id AND f2.rid = s.rid), 0) AS fo
                FROM egress_state s
               WHERE s.session_id = ?`,
         )
@@ -1333,7 +1337,11 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
     // The map caches only the rows this batch touches; every shift loop below
     // keeps it consistent after each op (a row first fetched AFTER a shift
     // reads its post-shift pos straight from the table).
+    // При загрузке с нуля цепочка вставок идёт строго в хвост. Любая другая
+    // операция возвращает нас к обычной проверке позиций и сдвигам до конца пакета.
+    let fromEmpty = firstOpSeq === 1 && ops.length > 1 && !db.prepare("SELECT 1 FROM egress_state WHERE session_id = ? LIMIT 1").get(sessionId);
     const posOf = new Map<number, number>();
+    const insert = db.prepare(INSERT_STATE_ROW);
     const posOfRid = (rid: number): number | undefined => {
         if (!posOf.has(rid)) {
             const row = db
@@ -1349,18 +1357,20 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
         // current content — the ops of this batch are written starting at
         // firstOpSeq, dense.
         const opSeq = firstOpSeq + i;
+        const preceding = ops[i - 1];
+        fromEmpty = fromEmpty && op.type === "I" && op.after === (preceding?.type === "I" ? preceding.rid : null);
         if (op.type === "I") {
-            if (posOfRid(op.rid) !== undefined) throw new EgressStateCorruptError(sessionId, `state apply: insert rid ${op.rid} already present`);
+            if (fromEmpty ? posOf.has(op.rid) : posOfRid(op.rid) !== undefined) throw new EgressStateCorruptError(sessionId, `state apply: insert rid ${op.rid} already present`);
             const at = op.after === null ? -1 : posOfRid(op.after);
             if (at === undefined && op.after !== null) throw new EgressStateCorruptError(sessionId, `state apply: insert anchor rid ${op.after} missing`);
             const pos = (at ?? -1) + 1;
-            db.prepare("UPDATE egress_state SET pos = pos + 1 WHERE session_id = ? AND pos >= ?").run(sessionId, pos);
-            db.prepare(INSERT_STATE_ROW).run(
+            if (!fromEmpty) db.prepare("UPDATE egress_state SET pos = pos + 1 WHERE session_id = ? AND pos >= ?").run(sessionId, pos);
+            insert.run(
                 sessionId, op.rid, op.msgid, op.partNum ?? null, pos, opSeq, op.tokens, op.typeTag,
                 op.direction ?? "req",
                 op.role ?? null, op.ts ?? null, op.sysIn ?? null, insertOpPayload(op), op.bytes, nowMs,
             );
-            for (const [k, p] of posOf) if (p >= pos) posOf.set(k, p + 1);
+            if (!fromEmpty) for (const [k, p] of posOf) if (p >= pos) posOf.set(k, p + 1);
             posOf.set(op.rid, pos);
         } else if (op.type === "D") {
             const s = posOfRid(op.start);

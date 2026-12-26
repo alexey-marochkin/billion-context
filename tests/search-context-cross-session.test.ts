@@ -61,7 +61,7 @@ function paramsOf(entry: FlatTool): Record<string, unknown> {
     return entry.parameters ?? entry.input_schema ?? entry.function?.parameters ?? {};
 }
 
-test("#841 schema: BILI arrays no longer add conversation_id to search_context (#1685); #1179 range args stay on decompress", () => {
+test("#841/#9228: search_context без conversation_id, decompress без удалённых границ диапазона", () => {
     const cases: [readonly unknown[], readonly unknown[], "flat" | "openai"][] = [
         [BILI_ACP_TOOLS_ANTHROPIC, ACP_TOOLS_ANTHROPIC, "flat"],
         [BILI_ACP_TOOLS_OPENAI, ACP_TOOLS_OPENAI, "openai"],
@@ -83,13 +83,11 @@ test("#841 schema: BILI arrays no longer add conversation_id to search_context (
             const e = t as FlatTool;
             return shape === "openai" ? e.function?.name : e.name;
         };
-        // #1179: decompress gains exactly two optional range params; #1995 adds one optional imageRef param plus its exact description note; everything else stays identical
+        // После удаления CCR остаются только расширение imageRef и его описание.
         const IMAGE_NOTE = ` Pass imageRef (an mNNNNN ref) to restore a stripped/folded image's original pixels to a file you open with the read tool; imageRef:"list" shows what is restorable.`;
-        const stripRange = (e: FlatTool): FlatTool => {
+        const stripImage = (e: FlatTool): FlatTool => {
             const params = paramsOf(e) as Record<string, unknown>;
             const props = { ...(params.properties as Record<string, unknown>) };
-            delete props.startId;
-            delete props.endId;
             delete props.imageRef;
             const p = { ...params, properties: props };
             const note = (d?: string) => (d?.endsWith(IMAGE_NOTE) ? d.slice(0, -IMAGE_NOTE.length) : d);
@@ -100,12 +98,13 @@ test("#841 schema: BILI arrays no longer add conversation_id to search_context (
         const biliDec = bili.find((t) => nameOf(t) === DECOMPRESS_TOOL_NAME) as FlatTool | undefined;
         const kernelDec = kernel.find((t) => nameOf(t) === DECOMPRESS_TOOL_NAME) as FlatTool | undefined;
         assert.ok(biliDec && kernelDec, `decompress missing in ${shape} array`);
-        assert.deepEqual(stripRange(biliDec), stripRange(kernelDec), "decompress differs only by the added range params + #1995 imageRef note");
+        assert.deepEqual(stripImage(biliDec), stripImage(kernelDec), "decompress differs only by #1995 imageRef and its note");
         const biliProps = paramsOf(biliDec).properties as Record<string, Record<string, unknown>>;
-        assert.equal(biliProps.startId?.type, "string");
-        assert.equal(biliProps.endId?.type, "string");
+        assert.equal(biliProps.startId, undefined);
+        assert.equal(biliProps.endId, undefined);
+        assert.equal(biliProps.imageRef?.type, "string");
         const decRequired = paramsOf(biliDec).required as string[] | undefined;
-        assert.ok(!decRequired?.includes("startId") && !decRequired?.includes("endId"), "range args must stay optional");
+        assert.ok(!decRequired?.includes("startId") && !decRequired?.includes("endId") && !decRequired?.includes("imageRef"));
 
         const biliRest = bili.filter((t) => t !== entry && nameOf(t) !== DECOMPRESS_TOOL_NAME);
         const kernelRest = kernel.filter((t) => t !== kernelEntry && nameOf(t) !== DECOMPRESS_TOOL_NAME);
@@ -187,13 +186,21 @@ test("#841 resident historical session served from memory without disk", () => {
 test("#841 cold-loaded historical session: read-only, file untouched, no save scheduled", async () => {
     _resetSessionsForTest();
     const dir = mkdtempSync(path.join(tmpdir(), "bili-xsearch-"));
+    const savedMode = process.env.BILI_STORAGE_UNIFIED;
+    const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    // Эта проверка читает старый двойной формат, а не новый журнал операций.
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    let writer: SessionStore | undefined, reader: SessionStore | undefined;
     try {
-        const writer = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+        writer = new SessionStore({ dir, enabled: true, debounceMs: 0 });
         const old = makeSession("pfa-old");
         compressInto(old);
         await writer.writeNow(old);
 
-        const reader = new SessionStore({ dir, enabled: true, debounceMs: 0 });
+        writer.closeQuietly();
+        writer = undefined;
+        reader = new SessionStore({ dir, enabled: true, debounceMs: 0 });
         await reader.boot();
         _setStoreForTest(reader);
 
@@ -217,6 +224,12 @@ test("#841 cold-loaded historical session: read-only, file untouched, no save sc
         assert.deepEqual(allFiles.map((f) => readFileSync(f, "utf8")), before, "target session file must be byte-identical after search");
         assert.equal(reader.hasPending("pfa-old"), false, "read-only search must not schedule a save");
     } finally {
+        writer?.closeQuietly();
+        reader?.closeQuietly();
+        if (savedMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = savedMode;
+        if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
         _setStoreForTest(new SessionStore({ enabled: false }));
         _resetSessionsForTest();
         rmrf(dir);

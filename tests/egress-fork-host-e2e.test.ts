@@ -700,9 +700,8 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
     // flow booking was deferred to the session's NEXT egress turn
     // (recordEgressTurn runs there) — but an envelope client never re-sends
     // the folded branch, so the summary never landed. The fix books the fold
-    // (summary carrier I + retired cells D-run) into egress_flow, atomically
-    // with the eg block ledger, at compress time. This asserts the booking is
-    // already present with NO model turn after the compress.
+    // #9373: на канале plugin резюме переносит сам вызов compress. Дублирующий
+    // acp_summary не нужен; блок и исключение оригиналов фиксируются сразу.
     const logs: string[] = [];
     const SUMMARY = "T12 summary: folded the middle cells at compress time. " + "y".repeat(64);
     const h = await harness(logs);
@@ -724,9 +723,9 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         // #8887: NO model turn has run since the compress — the booking must
         // already be in the flow + block ledger.
         const flowAfter = ustore.egressStateView("p12");
-        const carrier = flowAfter.find((r) => r.type === "acp_summary" || r.msgid.startsWith("acp_summary_"));
-        assert(carrier, "the summary carrier is booked into the flow at compress time (no turn ran)");
-        assert((carrier!.bytes ?? "").includes(SUMMARY), "the carrier row carries the summary bytes");
+        assert.equal(peekSession("p12")!.metadata.compressChannel, "plugin");
+        assert(!flowAfter.some(r => r.type === "acp_summary" || r.msgid.startsWith("acp_summary_")));
+        assert.equal(ustore.egressBlockView("p12").get("b1")?.summaryText, SUMMARY);
 
         // The covered cells (message-2/3/4) are retired; head/tail survive.
         const liveBytes = flowAfter.map((r) => r.bytes ?? "");
@@ -743,10 +742,7 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         // The host-observed snapshot now shows the folded conversation.
         const snapAfter = await snapshotFull(h.origin, "p12");
         assert.ok(snapAfter.orderedMessages.length < snap0.orderedMessages.length, `the snapshot shrank after the compress-time fold (${snap0.orderedMessages.length} -> ${snapAfter.orderedMessages.length})`);
-        // The summary is live in the snapshot, wrapped in the kernel's
-        // "[Compressed conversation section]" header — substring, not element
-        // equality (the carrier text is acp-tagged + headered, not bare SUMMARY).
-        assert(snapAfter.messages.some((mm) => (mm.text ?? "").includes(SUMMARY)), "the snapshot shows the fold summary live");
+        assert(!snapAfter.messages.some((mm) => (mm.text ?? "").includes(SUMMARY)), "no duplicate carrier before the tool echo");
         const snapTexts = snapAfter.messages.map((mm) => bareText(mm.text ?? ""));
         assert(!snapTexts.includes(HISTORY[1]!.content), "the snapshot shows the covered cell retired");
         assert(snapTexts.includes(HISTORY[0]!.content) && snapTexts.includes(HISTORY[4]!.content), "the snapshot shows head/tail live");

@@ -1,6 +1,7 @@
 import {
     blockDocs,
     collectBlockContent,
+    createInitialState,
     markBlockRestoredInline,
     matchToolMessagePattern,
     parseBoundary,
@@ -22,6 +23,8 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type Session } from "./session.js";
 import { getStore } from "./persist.js";
+import { legacyArchiveId, type EgressBlockSnapshot } from "./storage/egress-block.js";
+import type { UnifiedStore } from "./storage/store.js";
 import { safePrefix } from "./text-safe.js";
 import { decompressTmpCap as knobDecompressTmpCap } from "./knobs.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
@@ -117,7 +120,7 @@ function exportFailureReceipt(path: string, err: unknown, body: string): ProxyTo
  *  a status-carrying result (#2204) — success pointer on write, toolFail receipt
  *  when the target is refused or the write fails. Never a bare string, so no
  *  caller can re-wrap a failure as toolOk. */
-function toFilePointer(args: Record<string, unknown>, ctx: ProxyToolCtx, header: string, body: string): ProxyToolResult | null {
+function toFilePointer(args: Record<string, unknown>, ctx: ProxyToolCtx, header: string, body: string, exclusive = false): ProxyToolResult | null {
     const raw = args.toFile;
     if (raw === undefined || raw === null) return null;
     if (typeof raw !== "string") {
@@ -126,17 +129,24 @@ function toFilePointer(args: Record<string, unknown>, ctx: ProxyToolCtx, header:
     }
     const target = raw.trim();
     if (target === "") return null;
+    if (exclusive && (/^[\\/]{2}/.test(target) || /^file:/i.test(target))) {
+        return toolFail("[decompress FAILED: legacy exports require a new local file]");
+    }
     const t = resolveToFileTarget(target);
     if (t.refusal !== undefined) {
         ctx.log(`[acp-decompress] toFile refused before any file operation: ${t.refusal}`);
         return toolFail(`[decompress FAILED: ${t.refusal}]`);
     }
     const resolved = t.resolved!;
+    if (exclusive && (/^[\\/]{2}/.test(resolved) || (process.platform === "win32" && resolved.slice(2).includes(":")))) {
+        return toolFail("[decompress FAILED: legacy exports require a new local file]");
+    }
     try {
         mkdirSync(dirname(resolved), { recursive: true });
-        writeFileSync(resolved, body, { encoding: "utf8", mode: 0o600 });
+        writeFileSync(resolved, body, { encoding: "utf8", mode: 0o600, flag: exclusive ? "wx" : "w" });
         return toolOk(`${header}\nContent (${body.length} chars) written to: ${resolved}\nUse the read tool to access it.`);
     } catch (e) {
+        if (exclusive) return toolFail("[decompress FAILED: legacy export not written; choose a new local file]");
         ctx.log(`[acp-decompress] toFile write failed: ${resolved} — ${String(e)}`);
         return exportFailureReceipt(resolved, e, body);
     }
@@ -166,6 +176,53 @@ function hasRangeArgs(args: Record<string, unknown>): boolean {
     return start !== "" || end !== "";
 }
 
+// Только явно запрошенный архив своего чата. Ни sid, ни имя БД не принимаются из аргументов инструмента.
+function fromLegacy<T>(session: Session, read: (archive: UnifiedStore, id: string, sid: string) => T): T | undefined {
+    if (session.metadata.pluginAgent !== "dsh" || session.metadata.egressAuthority !== true) return;
+    const store = getStore().egressOpLogStore();
+    if (!store) return;
+    const base = session.id.replace(/^((?:session-)?[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}):dsh-cp:[a-zA-Z0-9_-]{1,128}$/, "$1");
+    return store.readLegacyArchive(archive => {
+        for (const sid of new Set([session.id, base])) {
+            const id = legacyArchiveId(sid);
+            if (archive.getSessionExt(id, "legacy:source:v1") === sid) return read(archive, id, sid);
+        }
+    });
+}
+
+function legacyImage(session: Session, ref: string): ProxyToolResult {
+    return fromLegacy(session, (archive, id, sid) => {
+        const map = archive.getSessionExt(id, "legacy:map:v1") as { media?: { seq: number; hash: string }[] };
+        if (!Array.isArray(map?.media)) throw new Error("Missing legacy media index");
+        if (ref === "legacy:list") {
+            const lines = map.media.map(({ seq }, i) => `legacy:i${i + 1} (legacy seq ${seq})`);
+            return toolOk(`[Legacy media: ${lines.length}]\n${lines.join("\n")}`);
+        }
+        const match = /^legacy:i([1-9]\d*)$/.exec(ref);
+        const item = match && map.media[Number(match[1]) - 1];
+        if (!item) return toolFail("[decompress FAILED: unknown legacy image; use legacy:list]");
+        const bytes = archive.readLegacyImage(sid, item.seq, item.hash);
+        const ext = bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) ? "png"
+            : bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? "jpg"
+            : bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP" ? "webp"
+            : /^GIF8[79]a$/.test(bytes.toString("ascii", 0, 6)) ? "gif" : undefined;
+        if (!ext) return toolFail("[decompress FAILED: unsupported legacy image format]");
+        const path = join(tmpdir(), `acp-legacy-${randomUUID()}.${ext}`);
+        writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
+        trackedTempFiles.push({ path, mtimeMs: Date.now() });
+        reapTempFiles();
+        return toolOk(`[Restored legacy image ${ref}]\n${path}`);
+    }) ?? toolFail("[decompress FAILED: no legacy archive for this chat]");
+}
+
+function legacyView(snapshot: EgressBlockSnapshot, full: boolean): { text: string; count: number } {
+    const view = JSON.parse(full ? snapshot.full : snapshot.one ?? snapshot.full);
+    if (typeof view?.text !== "string" || !Number.isSafeInteger(view.count) || view.count <= 0) {
+        throw new Error("Invalid legacy block snapshot");
+    }
+    return view;
+}
+
 export function resolveDecompress(
     args: Record<string, unknown>,
     ctx: ProxyToolCtx,
@@ -184,6 +241,7 @@ export function resolveDecompress(
         return toolFail('[decompress FAILED: imageRef must be a string (an mNNNNN ref or "list") — omit it to restore a text block]');
     }
     if (typeof ir === "string" && ir.trim() !== "") {
+        if (ir.trim().startsWith("legacy:")) return legacyImage(ctx.session, ir.trim());
         return resolveImageRestore(args, ctx);
     }
     const rawBlockId = args.blockId;
@@ -191,6 +249,14 @@ export function resolveDecompress(
         return toolFail("[decompress FAILED: blockId is required]");
     }
     const blockId = rawBlockId.trim();
+    if (blockId.startsWith("legacy:")) {
+        if (hasRangeArgs(args) || !/^legacy:b[1-9]\d*$/.test(blockId)) return toolFail("[decompress FAILED: use legacy:bN without message ranges]");
+        const snapshot = fromLegacy(ctx.session, (archive, id) => archive.readLegacyBlock(id, blockId.slice(7)));
+        if (!snapshot) return toolFail("[decompress FAILED: no such legacy block in this chat]");
+        const full = args.full === true || args.full === "true";
+        const view = legacyView(snapshot, full);
+        return deliverBlock(args, ctx, blockId, view.text, view.count, full);
+    }
     const block = ctx.core.decompress(blockId, ctx.session.state);
     if (!block) {
         // Removed-from-state blocks (the #2695 reap path, or a future archive
@@ -235,9 +301,13 @@ export function resolveDecompress(
         count = collected.count;
     }
     ctx.session.stats.wholeBlockRestores = (ctx.session.stats.wholeBlockRestores ?? 0) + 1;
+    return deliverBlock(args, ctx, blockId, body, count, full, block);
+}
 
-    const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""}]`;
-    const toFileOut = toFilePointer(args, ctx, header, body);
+function deliverBlock(args: Record<string, unknown>, ctx: ProxyToolCtx, blockId: string, body: string,
+    count: number, full: boolean, block?: CompressionBlock): ProxyToolResult {
+    const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""}${block ? "" : ", read-only legacy archive; old refs are not live"}]`;
+    const toFileOut = toFilePointer(args, ctx, header, body, !block);
     if (toFileOut !== null) return toFileOut;
     const safeBlockId = blockId.replace(/[^a-zA-Z0-9_-]/g, "-");
     const outPath = body.length > 10000 ? join(tmpdir(), `acp-decompress-${safeBlockId}-${randomUUID()}.txt`) : null;
@@ -249,7 +319,7 @@ export function resolveDecompress(
             reapTempFiles();
             return toolOk(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
         } catch (e) {
-            return exportFailureReceipt(outPath, e, body);
+            return block ? exportFailureReceipt(outPath, e, body) : toolFail("[decompress FAILED: could not write legacy export]");
         }
     }
     // #398/#403 + #1294 P2 wiring (dedup of #1316 × #1298): a successful INLINE
@@ -261,7 +331,7 @@ export function resolveDecompress(
     // byte-identical to pre-refold behavior (no flag, no hint — the material
     // lives in a temp file, not the conversation). Range-arg requests are
     // refused above; inactive blocks can never refold.
-    if (!block.active) return toolOk(`${header}\n${body}`);
+    if (!block?.active) return toolOk(`${header}\n${body}`);
     // The kernel result is idempotent — a repeat restore recomputes the same
     // span, so the hint stays byte-identical across repeats (old contract:
     // repeat decompress returns identical content). Only the FIRST restore
@@ -835,6 +905,18 @@ export function executeSearchContextTarget(
     ctx?: { messages: CoreMessage[]; config: Config; session: Session; log: (msg: string) => void },
 ): ProxyToolResult {
     const requested = typeof args.conversation_id === "string" ? args.conversation_id.trim() : "";
+    if (ctx?.session.metadata.pluginAgent === "dsh" && typeof args.query === "string" && args.query.startsWith("legacy:")) {
+        if (requested || sessionId !== ctx.session.id) return toolFail("[search_context FAILED: legacy search is limited to this chat]");
+        const blocks = fromLegacy(ctx.session, (archive, id) => archive.readLegacyBlocks(id));
+        if (!blocks) return toolFail("[search_context FAILED: no legacy archive for this chat]");
+        const archive = createInitialState();
+        for (const [id, snap] of blocks) {
+            if (!snap.block || snap.block.blockId !== id) throw new Error("Invalid legacy block identity");
+            archive.blocks.push({ ...snap.block, blockId: `legacy:${id}` });
+        }
+        const originals = [...blocks].map(([id, snap]) => ({ blockId: `legacy:${id}`, text: stripAcpTags(legacyView(snap, true).text) }));
+        return executeSearchContext({ ...args, query: args.query.slice(7).trim() }, core, archive, undefined, undefined, () => originals);
+    }
     // #1336: plan-aware re-ranking applies to OWN-session searches only —
     // foreign lookups stay read-only lexical (no other session's plan state).
     const plan: SearchPlanOpts | undefined = ctx && effectiveSearchPlanAware(ctx.session)
