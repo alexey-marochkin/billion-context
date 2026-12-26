@@ -81,12 +81,11 @@ MIRROR=$(jget mirror "")
 GIT_PROXY=$(jget gitProxy "")
 NPM_REG=$(jget npmRegistry "https://registry.npmjs.org")
 TURN_MS=$(jget turnTimeoutMs "300000")
-AGENTS=$(jget agents "dsh,pi,codex,opencode,claude,dsh-google")
+AGENTS=$(jget agents "dsh,pi,codex,opencode,claude,compress-health")
 AGENTS_R=$(jget agentsR "dsh,pi")
 SNAPBASE=$(jget snapBase "")
 LANE_SCRIPT=$(jget laneScript "")
 SNAP_RENDER=$(jget snapshotRender "")
-ENVELOPE=$(jget envelope "")
 R_CORPUS=$(jget r.corpusTokens "80000")
 R_WINDOW=$(jget r.window "16384")
 R_CAP=$(jget r.capRatio "0.4")
@@ -141,14 +140,13 @@ if [ -n "$LANE_SCRIPT" ]; then RUN+=(-e GATE_LANE_SCRIPT="$LANE_SCRIPT"); fi
 # plane live in the P/R lane bili.json (config tier — the env tier never
 # reaches the lane proxies because cleanEnv() strips BILI_* by design).
 if [ -n "$SNAP_RENDER" ]; then RUN+=(-e GATE_SNAPSHOT_RENDER="$SNAP_RENDER"); fi
-# GATE_ENVELOPE: the x_bili_env lane (rollout.features.pluginEnvelope).
-# Defaults ON whenever GATE_SNAPBASE is set (the egressplane gate exercises
-# the envelope); set "0" for the pre-envelope contrast run.
-if [ -n "$ENVELOPE" ]; then RUN+=(-e GATE_ENVELOPE="$ENVELOPE"); fi
 # GATE_MARATHON_CHUNKS: bounded P-lane fold-marathon subset for fast validation.
 # The full default remains 36 files / 3 restart cycles; an explicit small value
 # still runs every cycle, only with fewer fresh-read files per cycle.
 if [ -n "${GATE_MARATHON_CHUNKS:-}" ]; then RUN+=(-e GATE_MARATHON_CHUNKS="$GATE_MARATHON_CHUNKS"); fi
+# GATE_COMPRESS_CHUNKS: the compress-health canary's marathon length (default 48).
+# Unset = falls back to GATE_MARATHON_CHUNKS (then 48), so a fast run bounds it too.
+if [ -n "${GATE_COMPRESS_CHUNKS:-}" ]; then RUN+=(-e GATE_COMPRESS_CHUNKS="$GATE_COMPRESS_CHUNKS"); fi
 if [ "$NETWORK" = "bridge" ]; then
   RUN+=(--add-host=host.docker.internal:host-gateway)
 else
@@ -166,6 +164,7 @@ RUN+=(-e MODEL1_BASE_URL="$M1_URL" -e MODEL1_MODEL="$M1_MODEL" -e MODEL1_API_KEY
   -e GATE_CONCURRENT="${GATE_CONCURRENT:-1}" \
   -e GATE_P_CONC="${GATE_P_CONC:-4}" -e GATE_R_CONC="${GATE_R_CONC:-2}" \
   -e GATE_TURN_ALIGNED="${GATE_TURN_ALIGNED:-}" \
+  -e GATE_ENVELOPE_DEBUG="${GATE_ENVELOPE_DEBUG:-}" \
   -v bili-gate-npm-cache:/root/.npm \
   -v "$OUT_DIR:/work" \
   -e GATE_REV="$REV" -e GATE_SKIP="$SKIP" -e GATE_KEEP="$KEEP" \
@@ -183,7 +182,7 @@ fi
 # OLD image without a word. On failure we may reuse the existing image ONLY
 # after proving its lane scripts are byte-identical to this working tree;
 # any drift is FATAL — the gate must never run on stale lane logic.
-LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs egress-db-assert.mjs verdaccio.config.yaml"
+LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs restart-window.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs egress-db-assert.mjs review-db-assert.mjs eg-mode-assert.mjs eg-fold-coverage.mjs bounded-read.mjs coverage-fingerprint.mjs claude-identity.mjs verdaccio.config.yaml"
 if ! docker build -q -t bili-gate . >/dev/null; then
   echo "WARN: docker build failed — verifying existing image before reuse" >&2
   stale_guard_ok=1

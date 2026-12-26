@@ -27,12 +27,7 @@ interface ReportData {
     contextWindow?: number;
     contextTokensSource?: string;
     contextBest?: { tokens?: number };
-    retrieveCalls?: number;
-    retrieveHits?: number;
-    retrieveMisses?: number;
     wholeBlockRestores?: number;
-    wholeBlockRestoresPreciseAvailable?: number;
-    rangeRestores?: number;
     blockDetails?: Array<{ active?: boolean }>;
     ledger?: ({
         totals?: { newContent?: number; compRepay?: number; ttlRepay?: number; residual?: number; balanced?: boolean };
@@ -180,8 +175,7 @@ export function buildSessionReportMd(d: ReportData, opts: ReportOpts = {}): stri
     L.push("| " + t("ov.cached_tokens") + " | " + f.W(Number(d.cachedTokens) || 0) + " |");
     L.push("| " + t("ov.output_tokens") + " | " + f.W(Number(d.outputTokens) || 0) + " |");
     L.push("| " + t("det.hitrate") + " | " + ((Number(d.inputTokens) > 0) ? ((Number(d.cachedTokens) || 0) / Number(d.inputTokens) * 100).toFixed(1) + "%" : f.none) + " |");
-    if ((Number(d.retrieveCalls) || 0) > 0) L.push("| " + t("det.ccr") + " | " + t("det.ccr_detail", { calls: d.retrieveCalls || 0, hits: d.retrieveHits || 0, misses: d.retrieveMisses || 0 }) + " |");
-    if ((Number(d.wholeBlockRestores) || 0) > 0 || (Number(d.rangeRestores) || 0) > 0) L.push("| " + t("det.decompress") + " | " + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0, precise: d.wholeBlockRestoresPreciseAvailable || 0, ranges: d.rangeRestores || 0 }) + " |");
+    if ((Number(d.wholeBlockRestores) || 0) > 0) L.push("| " + t("det.decompress") + " | " + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0 }) + " |");
     L.push("");
     L.push("## " + t("det.trajectory"));
     L.push("");
@@ -346,8 +340,7 @@ export function buildSessionReportSvg(d: ReportData, opts: ReportOpts = {}): Svg
         [t("ov.output_tokens"), f.W(Number(d.outputTokens) || 0)],
         [t("det.rpt_hit"), (Number(d.inputTokens) > 0) ? ((Number(d.cachedTokens) || 0) / Number(d.inputTokens) * 100).toFixed(1) + "%" : f.none, ACC]
     ]);
-    if ((Number(d.retrieveCalls) || 0) > 0) noteLine(t("det.ccr") + ": " + t("det.ccr_detail", { calls: d.retrieveCalls || 0, hits: d.retrieveHits || 0, misses: d.retrieveMisses || 0 }));
-    if ((Number(d.wholeBlockRestores) || 0) > 0 || (Number(d.rangeRestores) || 0) > 0) noteLine(t("det.decompress") + ": " + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0, precise: d.wholeBlockRestoresPreciseAvailable || 0, ranges: d.rangeRestores || 0 }));
+    if ((Number(d.wholeBlockRestores) || 0) > 0) noteLine(t("det.decompress") + ": " + t("det.decompress_detail", { blocks: d.wholeBlockRestores || 0 }));
     section(t("det.trajectory"));
     if (!lines.length) noteLine(t("det.trajectory_empty"));
     else {

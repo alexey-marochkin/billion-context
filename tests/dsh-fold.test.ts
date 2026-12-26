@@ -8,6 +8,7 @@ import test from "node:test";
 import { defaultConfig } from "acp-kernel";
 import WebSocket, { WebSocketServer } from "ws";
 import { _resetRegisterForTest, _stateToolsReadyForTest, apply, type PluginContext } from "../src/agent/dsh-native.ts";
+import { createEnvelopeAttach, zipWireEntries } from "../src/agent/envelope-attach.ts";
 import { recordContextObservation } from "../src/cache-ledger.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setStoreForTest, SessionStore } from "../src/persist.ts";
@@ -15,6 +16,9 @@ import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { _setForTest } from "../src/registry.ts";
 import { ResponsesWsUpstream } from "../src/responses-ws.ts";
 import { startServer } from "../src/server.ts";
+import { scanAnchorTags } from "../src/server/egress-anchor.ts";
+import { RESPONSES_REANCHOR_KEY } from "../src/server/responses-delta-lane.ts";
+import { THREADS_REANCHOR_KEY } from "../src/server/threads-lane.ts";
 import { _resetSessionsForTest, getSession, markDirty } from "../src/session.ts";
 import { closeServers } from "./server-close-guard.ts";
 
@@ -34,7 +38,7 @@ async function originOf(server: http.Server) {
 }
 
 // Настоящие HTTP, ядро и SQLite. Подменены только поставщик модели и службы DSH.
-async function fixture(egress: boolean) {
+async function fixture(egress: boolean, incremental = false) {
     const dir = mkdtempSync(join(root, "run-"));
     process.env.BILI_ROLLOUT_EGRESS_PLANE = egress ? "1" : "0";
     _resetSessionsForTest();
@@ -62,13 +66,23 @@ async function fixture(egress: boolean) {
     const base = await originOf(server);
     const sid = `session-test-${egress}`;
     const messages = Array.from({ length: 30 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `source-${i}: ${"example sample ".repeat(220)}` }));
+    const envelope = createEnvelopeAttach();
     const send = async (tail = false) => {
         const history = tail ? [...messages, { role: "user", content: "new user message" }] : messages;
+        const payload = { model: tail ? "narrow" : "wide", stream: false, max_tokens: 1024, messages: history, biliMsgIds: history.map((_, i) => `d${i}`) };
+        const wire = incremental ? envelope.attach(payload, sid, () => zipWireEntries(history, payload.biliMsgIds)) : payload;
+        assert.ok(wire && Array.isArray(wire.messages));
+        if (incremental && tail) assert.equal(wire.messages.length, 2, "DSH отправляет только последний ответ с якорем и новую реплику");
         const res = await fetch(`${base}/v1/chat/completions`, { method: "POST",
             headers: { "content-type": "application/json", "x-acp-session": sid, "x-bili-plugin": "dsh", "x-bili-plugin-purpose": "conversation", "x-bili-plugin-conversation": sid },
-            body: JSON.stringify({ model: tail ? "narrow" : "wide", stream: false, max_tokens: 1024, messages: history, biliMsgIds: history.map((_, i) => `d${i}`) }) });
+            body: JSON.stringify(wire) });
         const response = await res.text();
         assert.equal(res.status, 200, response.slice(0, 400));
+        if (incremental) {
+            const reply = JSON.parse(response).choices[0].message;
+            assert.equal(scanAnchorTags(reply.content).length, 1);
+            messages.push(reply);
+        }
         return lastBody;
     };
     const plan = async (args: Record<string, unknown> = {}, headers: Record<string, string> = {}) => {
@@ -122,6 +136,7 @@ for (const egress of [true, false]) test(`DSH: безопасное сжатие
         if (egress) assert.equal(f.store.egressOpLogStore()?.egressBlockView(f.sid).size, 1);
         const cold = await f.store.loadAsync(f.sid);
         assert.ok(cold?.state.blocks.some(b => b.active && b.summary === summary), "резюме доступно из хранилища до следующей генерации");
+        assert.ok(cold?.blockContents.get(session.state.blocks[0]!.blockId)?.full.text.includes("source-3:"), "хранилище сохранило оригиналы для decompress");
         const next = await f.plan();
         assert.equal(next.data.tokens, saved.data.tokens, "прогресс измерен по фактическому представлению после сжатия");
         assert.ok(next.data.tokens < current.data.tokens, `${next.data.tokens} >= ${current.data.tokens}`);
@@ -129,6 +144,55 @@ for (const egress of [true, false]) test(`DSH: безопасное сжатие
         assert.ok(sent.includes(summary), sent.slice(0, 200));
         assert.ok(sent.includes("source-29") && sent.includes("new user message"));
         assert.ok(!sent.includes("source-3:"));
+    } finally { await f.close(); }
+});
+
+test("DSH: /compact сохраняет резюме и выданный якорь для инкрементального запроса", { timeout: 20000 }, async () => {
+    const f = await fixture(true, true);
+    try {
+        await f.send();
+        const session = getSession(f.sid);
+        assert.equal(session.metadata.compressChannel, "plugin");
+        const db = f.store.egressOpLogStore()!;
+        const reply = db.egressStateView(f.sid).filter(r => r.direction === "res");
+        assert.ok(reply.length > 0);
+        const plan = await f.plan();
+        assert.ok(plan.data.revision, plan.data.code);
+        const saved = await f.plan({ summary, revision: plan.data.revision });
+        assert.equal(saved.data.applied, true, saved.data.code);
+        const rows = db.egressStateView(f.sid);
+        assert.deepEqual(rows.filter(r => r.direction === "res"), reply, "последний ответ сохраняет байты и rid");
+        const carriers = rows.filter(r => r.type === "acp_summary");
+        assert.equal(carriers.length, 1);
+        assert.ok(carriers[0]!.bytes.includes(summary));
+        assert.equal(session.state.blocks[0]!.carrierRid, carriers[0]!.rid);
+        assert.ok(!rows.some(r => r.bytes.includes("source-3:")), "исходные строки исключены из активного представления");
+        assert.equal(f.store.getSessionExt(f.sid, THREADS_REANCHOR_KEY), true);
+        assert.equal(f.store.getSessionExt(f.sid, RESPONSES_REANCHOR_KEY), true);
+        const sent = await f.send(true);
+        assert.equal(sent.split(summary).length - 1, 1, "модель получила ровно одну копию резюме");
+        assert.ok(sent.includes("source-29") && sent.includes("new user message"));
+        assert.ok(!sent.includes("source-3:"));
+    } finally { await f.close(); }
+});
+
+test("DSH: /compact отменяет запись при нечитаемом последнем ответе", { timeout: 20000 }, async t => {
+    const f = await fixture(true, true);
+    try {
+        await f.send();
+        const plan = await f.plan();
+        assert.ok(plan.data.revision, plan.data.code);
+        const db = f.store.egressOpLogStore()!;
+        const read = db.egressStateView.bind(db);
+        const original = read(f.sid);
+        assert.ok(original.some(r => r.direction === "res"));
+        t.mock.method(db, "egressStateView", (sid: string) => read(sid).map(r => r.direction === "res" ? { ...r, bytes: "{" } : r));
+        const result = await f.plan({ summary, revision: plan.data.revision });
+        assert.equal(result.status, 500);
+        assert.equal(result.data.code, "DSH_FOLD_FAILED");
+        assert.equal(getSession(f.sid).state.blocks.length, 0);
+        assert.equal(db.egressBlockView(f.sid).size, 0);
+        assert.deepEqual(read(f.sid), original);
     } finally { await f.close(); }
 });
 

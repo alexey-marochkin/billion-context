@@ -14,6 +14,9 @@ import { rmrf } from "./tmp-rm.ts";
 process.env.NODE_TEST_CONTEXT = process.env.NODE_TEST_CONTEXT ?? "1";
 
 async function withEnv<T>(env: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
+    // A machine-level BILI_DSH_INLINE=1 must not flip these attach/spawn
+    // scenarios into the inline arm: neutralized unless the case sets it.
+    if (!Object.prototype.hasOwnProperty.call(env, 'BILI_DSH_INLINE')) env = { ...env, BILI_DSH_INLINE: undefined };
     const prev: Record<string, string | undefined> = {};
     for (const [key, value] of Object.entries(env)) {
         prev[key] = process.env[key];
@@ -179,9 +182,8 @@ test("#1809: live /bili/origin route reflects the bound origin", async () => {
             _resetRegisterForTest("http://127.0.0.1:8787");
             const routes: RouteRow[] = [];
             apply(routeCtx(routes, []) as Parameters<typeof apply>[0]);
-            // #3373: the panel now registers two routes — the origin probe and
-            // the /__bili admin relay (fail-closed while the gate is off).
-            assert.equal(routes.length, 2);
+            // origin probe + /__bili admin relay + the session gate route.
+            assert.equal(routes.length, 3);
             const originRoute = routes.find((r) => r.path === "/bili/origin")!;
             const relayRoute = routes.find((r) => r.path === "/__bili")!;
             assert.equal(originRoute.kind, "exact");
@@ -205,7 +207,7 @@ test("#1809: /bili/origin answers null before binding", async () => {
             _resetRegisterForTest(undefined);
             const routes: RouteRow[] = [];
             apply(routeCtx(routes, []) as Parameters<typeof apply>[0]);
-            assert.equal(routes.length, 2);
+            assert.equal(routes.length, 3);
             const originRoute = routes.find((r) => r.path === "/bili/origin")!;
             const res = new FakeRes();
             await originRoute.handler({}, res);
@@ -303,13 +305,13 @@ test("#1809: route registration rides the injected context's effect lifecycle", 
             assert.equal(effects.length, 1, "registration must be wrapped in the context effect");
             assert.equal(effects[0].label, "bili: panel routes (origin + admin relay)");
             const cleanup = effects[0].fn();
-            assert.equal(routes.length, 2);
+            assert.equal(routes.length, 3);
             // #3373 review: the effect fn must hand back a combined disposer —
             // dsh calls it on re-run to un-register BOTH routes; returning
             // undefined lets stale duplicates accumulate in the router table.
             assert.equal(typeof cleanup, "function", "the combined disposer doubles as the effect cleanup");
             (cleanup as () => void)();
-            assert.equal(disposed, 2);
+            assert.equal(disposed, 3);
         });
     } finally {
         rmrf(home);
@@ -566,6 +568,7 @@ async function mountClient(extra: Record<string, unknown>, slotName = "settings.
         },
         useEffect: runEffect,
         useLayoutEffect: runEffect,
+        useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
         useRef: (init: unknown): { current: unknown } => {
             const i = hookIndex++;
             if (!(i in hookStates)) hookStates[i] = { current: init ?? null };
@@ -676,6 +679,7 @@ test("Русский интерфейс DSH: словари, панели, вк�
         }
         assert.equal((m.optionsBySlot.get("settings.section")!.label as () => string)(), "Настройки bili");
         assert.equal((m.optionsBySlot.get("conversation.view")!.label as () => string)(), "Контекст");
+        assert.equal((m.optionsBySlot.get("conversation.input.model.options")!.label as () => string)(), "Сжатие контекста");
         // Внешний пакет dsh-russian-lang может заменить nav на то же значение, что и в en.
         ru.nav = en.nav;
         m.component();
@@ -728,6 +732,7 @@ test("DSH: региональный код ru-RU и старые версии б
         const frame = findTag(m.component(), "iframe");
         assert.equal(frame?.props?.src, `${origin}/__bili/?embed=1&lang=${expected}#/overview`);
         assert.equal(frame?.props?.title, m.dicts.bili[expected].title);
+        assert.equal((m.optionsBySlot.get("conversation.input.model.options")!.label as () => string)(), m.dicts.bili[expected].mc_row);
         m.runCleanups();
     }
 });
@@ -770,8 +775,16 @@ test("#1590/#2125: client bundle registers the settings.section entry bili AND t
 
     const m = await mountClient(extra);
     assert.deepEqual(Array.from(m.inject), ["slots", "locale"]);
-    assert.deepEqual(m.slotsOrder, ["settings.section", "plugins.bundle.config", "conversation.view", "shell.overlay"]);
-    assert.equal(m.optionsBySlot.size, 4);
+    assert.deepEqual(m.slotsOrder, [
+        "settings.section",
+        "plugins.bundle.config",
+        "conversation.view",
+        "shell.overlay",
+        "conversation.input.model.options",
+        "conversation.input.model.pane",
+        "conversation.composer.dock",
+    ]);
+    assert.equal(m.optionsBySlot.size, 7);
     // #3862: the per-session Context tab sits right of the built-in chat (0) /
     // trajectory (10) faces and any third-party context tab (dsh-context: 20).
     const viewSlot = m.optionsBySlot.get("conversation.view")!;
@@ -2118,8 +2131,15 @@ test("#4237: contextTab=false hides the Context tab; absent field fails open to 
     const hidden = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", contextTab: false } });
     // #4254: the shell.overlay availability pill is NOT user-hidable — it rides along
     // even when the Context tab is hidden (it is an error surface, not a preference).
-    assert.deepEqual(hidden.slotsOrder, ["settings.section", "plugins.bundle.config", "shell.overlay"]);
-    assert.equal(hidden.optionsBySlot.size, 3);
+    assert.deepEqual(hidden.slotsOrder, [
+        "settings.section",
+        "plugins.bundle.config",
+        "shell.overlay",
+        "conversation.input.model.options",
+        "conversation.input.model.pane",
+        "conversation.composer.dock",
+    ]);
+    assert.equal(hidden.optionsBySlot.size, 6);
     assert.ok(!hidden.optionsBySlot.has("conversation.view"), "hidden tab registers nothing");
     assert.ok(hidden.optionsBySlot.has("shell.overlay"), "the #4254 pill stays registered");
     hidden.runCleanups();
@@ -2130,7 +2150,15 @@ test("#4237: contextTab=false hides the Context tab; absent field fails open to 
     // explicit on keeps it; (absent-field fail-open is pinned by the #1590/#2125
     // and #3862 tests above, which mount without the field).
     const shown = await mountClient({ ...baseExtra(), __BILI__: { origin: "http://127.0.0.1:8787", contextTab: true } });
-    assert.deepEqual(shown.slotsOrder, ["settings.section", "plugins.bundle.config", "conversation.view", "shell.overlay"]);
+    assert.deepEqual(shown.slotsOrder, [
+        "settings.section",
+        "plugins.bundle.config",
+        "conversation.view",
+        "shell.overlay",
+        "conversation.input.model.options",
+        "conversation.input.model.pane",
+        "conversation.composer.dock",
+    ]);
     shown.runCleanups();
 });
 
@@ -2365,6 +2393,80 @@ test("#4406: the Context tab marks the conversation scroll container and hides t
 
     m.runCleanups();
     assert.equal(scrollAttrs.has("data-bili-surface"), false, "leaving the tab drops the marker");
+});
+
+test("#9183: статистика DSH не дублирует переключатель при собственных мутациях и снимает только свои узлы", async () => {
+    let changes = 0;
+    let expanded = true;
+    let disconnected = false;
+    let notify: () => void = () => assert.fail("Наблюдатель не подключён");
+    class Part {
+        parentElement: Part | null = null;
+        children: Part[] = [];
+        style = {};
+        textContent = "";
+        setAttribute() {}
+        addEventListener() {}
+        appendChild(node: Part) {
+            changes++;
+            this.children.push(node);
+            node.parentElement = this;
+        }
+        removeChild(node: Part) {
+            assert.equal(node.parentElement, this);
+            changes++;
+            this.children.splice(this.children.indexOf(node), 1);
+            node.parentElement = null;
+        }
+    }
+    const host = new Part(), foreign = new Part();
+    host.appendChild(foreign);
+    let anchor = foreign;
+    const document = {
+        head: new Part(), body: new Part(), createElement: () => new Part(), querySelector: () => null,
+        querySelectorAll: () => [{ querySelectorAll: () => [anchor] }],
+    };
+    const seat = {
+        ownerDocument: document, children: [],
+        parentElement: { matches: () => true, querySelector: () => ({ getAttribute: () => String(expanded) }) },
+    };
+    const locale: ClientLocale = { active: "ru", dictionary: "ru" };
+    const m = await mountClient({
+        document,
+        MutationObserver: class {
+            constructor(callback: () => void) { notify = callback; }
+            observe() {}
+            disconnect() { disconnected = true; }
+        },
+        fetch: async () => ({ ok: true, json: async () => ({ sessionId: "chat", enabled: false }) }),
+    }, "conversation.composer.dock", { biliUsageSessionId: "chat" }, locale);
+    const tree = m.component() as ElementNode;
+    (tree.props!.ref as (node: unknown) => void)(seat);
+    notify();
+    assert.equal(host.children.length, 3);
+    assert.equal(host.children[1].textContent, "Сжатие контекста");
+    const writes = changes;
+    notify();
+    locale.active = locale.dictionary = "en";
+    m.component();
+    notify();
+    assert.equal(host.children[1].textContent, "Million context");
+    assert.equal(changes, writes, "Повторное уведомление не должно вызывать ещё одну мутацию");
+    const nextHost = new Part();
+    anchor = new Part();
+    nextHost.appendChild(anchor);
+    notify();
+    assert.deepEqual(host.children, [foreign]);
+    assert.equal(nextHost.children.length, 3);
+    expanded = false;
+    notify();
+    assert.deepEqual(nextHost.children, [anchor]);
+    expanded = true;
+    notify();
+    assert.equal(nextHost.children.length, 3);
+    m.runCleanups();
+    assert.equal(disconnected, true);
+    assert.deepEqual(nextHost.children, [anchor]);
 });
 
 test("#6587: both dark palettes bind color-scheme so native controls follow the theme", () => {

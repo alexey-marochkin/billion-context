@@ -442,18 +442,21 @@ test("Оба формата отчёта поддерживают ru и ru-RU, �
     const data = {
         id: "session-01", title: "PRIVATE", label: "SECRET", upstreamOrigin: "https://api.example.com/v1",
         contextTokensSource: "estimate", contextTokens: 111, systemPromptTokens: 34,
-        blockDetails: [{ active: true }, { active: false }], retrieveCalls: 2, retrieveHits: 1, retrieveMisses: 1,
+        blockDetails: [{ active: true }, { active: false }], wholeBlockRestores: 2,
         ledger: { stability: { paired: 2, equal: 1, diverged: 1, mid: 1 }, lines: [{ input: 99, cached: 45 }] },
     };
     for (const lang of ["ru", "ru-RU"]) {
         const md = buildSessionReportMd(data, { lang });
         assert.match(md, /^# billion-context — отчёт о сеансе/);
         for (const report of [md, buildSessionReportSvg(data, { lang }).svg]) {
-            for (const text of ["Сведения о сеансе", "Системный промпт", "Всего: 2 · активных: 1", "Извлечение данных CCR", "Расхождений", "session-01", "api.example.com"]) {
+            for (const text of ["Сведения о сеансе", "Системный промпт", "Всего: 2 · активных: 1", "Вызовы decompress", "Блоков целиком: 2", "Расхождений", "session-01", "api.example.com"]) {
                 assert.ok(report.includes(text), text);
             }
-            assert.doesNotMatch(report, /PRIVATE|SECRET|session report|system prompt|identical|diverged|\p{Script=Han}/u);
+            assert.doesNotMatch(report, /PRIVATE|SECRET|session report|system prompt|identical|diverged|CCR|\{(?:precise|ranges)\}|\p{Script=Han}/u);
         }
+        const noRestores = { ...data, wholeBlockRestores: 0 };
+        assert.doesNotMatch(buildSessionReportMd(noRestores, { lang }), /Вызовы decompress/);
+        assert.doesNotMatch(buildSessionReportSvg(noRestores, { lang }).svg, /Вызовы decompress/);
         assert.match(buildSessionReportMd(data, { lang, mask: false }), /Название: PRIVATE/);
     }
     assert.match(buildSessionReportMd(data, { lang: "unknown" }), /基本信息/);

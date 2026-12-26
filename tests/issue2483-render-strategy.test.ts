@@ -11,6 +11,15 @@ import { loadRoutes, type ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
+// This suite pins the RENDER STRATEGY wire bytes, not egress identity. The
+// egress plane (DEFAULT-ON since the 2026-12-09 ruling) derives message identity
+// from the ledger (#8949): with the store disabled here (SessionStore
+// {enabled:false}) anonymous rows carry no refs, so nothing gets tagged — by
+// design, not drift. The plane-ON side is pinned by c6-egress-seq-authority /
+// c7-switch-matrix / tests/egress-identity-required.test.ts and the cache
+// experiment e2e. Pin the legacy lane so this probe keeps testing what it says.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 // #2483: the effective render strategy had two consistency holes:
 //   (a) the processTurn diag line hardcoded renderTags=text-only even when
 //       renderNone was active (misleading log);
@@ -270,7 +279,7 @@ test("#2483 openai lane default: assistant text is tagged (behavior unchanged)",
         assert.equal(res.status, 200);
         assert.equal(seen.length, 1);
         const a = chatAssistantText(seen[0]!);
-        assert.ok(a.startsWith("<acp tokens="), `default strategy tags assistant text, got: ${JSON.stringify(a.slice(0, 40))}`);
+        assert.ok(a.startsWith("<acp dir=\"req\" tokens="), `default strategy tags assistant text, got: ${JSON.stringify(a.slice(0, 40))}`);
         assert.ok(a.includes("hi there"), "original text survives after the tag");
         assert.ok(chatSystemText(seen[0]!).includes("NEVER echo"), "tags-only prohibition rides along by default");
     } finally {
@@ -316,7 +325,7 @@ test("#2483 google lane default: model text is tagged (behavior unchanged)", asy
         assert.equal(res.status, 200);
         assert.equal(seen.length, 1);
         const t = googleModelText(seen[0]!);
-        assert.ok(t.startsWith("<acp tokens="), `default strategy tags model text, got: ${JSON.stringify(t.slice(0, 40))}`);
+        assert.ok(t.startsWith("<acp dir=\"req\" tokens="), `default strategy tags model text, got: ${JSON.stringify(t.slice(0, 40))}`);
         assert.ok(t.includes("hi there"), "original text survives after the tag");
         assert.ok(googleSystemText(seen[0]!).includes("NEVER echo"), "tags-only prohibition rides along by default");
     } finally {
@@ -365,7 +374,7 @@ test("#8523 anthropic lane default: plain-text tool_result is tagged", async () 
         assert.equal(res.status, 200);
         assert.equal(seen.length, 1);
         const tr = anthropicToolResultText(seen[0]!);
-        assert.ok(tr.startsWith("<acp tokens="), `default strategy tags tool_result, got: ${JSON.stringify(tr.slice(0, 40))}`);
+        assert.ok(tr.startsWith("<acp dir=\"req\" tokens="), `default strategy tags tool_result, got: ${JSON.stringify(tr.slice(0, 40))}`);
         assert.ok(tr.includes("sunny and 20C"), "original tool_result text survives after the tag");
     } finally {
         await harness.stop();
@@ -414,7 +423,7 @@ test("#8523 responses lane default: plain-string tool output is tagged", async (
         assert.equal(res.status, 200);
         assert.equal(seen.length, 1);
         const out = responsesToolOutputText(seen[0]!);
-        assert.ok(out.startsWith("<acp tokens="), `default strategy tags tool output, got: ${JSON.stringify(out.slice(0, 40))}`);
+        assert.ok(out.startsWith("<acp dir=\"req\" tokens="), `default strategy tags tool output, got: ${JSON.stringify(out.slice(0, 40))}`);
         assert.ok(out.includes("sunny and 20C"), "original tool output text survives after the tag");
         assert.equal(responsesToolCallArguments(seen[0]!), "{\"loc\":\"SF\"}", "function_call arguments stay byte-exact");
     } finally {

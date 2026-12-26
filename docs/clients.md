@@ -133,9 +133,9 @@ Two lanes, same plugin (#941):
      bili owns the lane, and the preset gate rows in the bundle patch make
      each Web preset wait for that overlay's service before it can register.
      Native
-    auto-compaction and the stock `/compact` command are OFF in these
-    profiles too (#4002, #3651/#3666). This fork registers its own
-    `/compact` command, backed by the same ACP blocks as other folds. Since #4147 the overlay matches
+    auto-compaction remains OFF. This fork registers its own ACP-backed
+    `/compact` unless `BILI_DSH_NATIVE_COMPACTION=1` explicitly selects
+    the stock command. Since #4147 the overlay matches
     STRUCTURALLY — any entry whose resolved `config.plugins` nests
     `compaction-basic`/`command-compact` rows gets them disabled, custom
     and profile-local presets exactly like the factory ones (the four

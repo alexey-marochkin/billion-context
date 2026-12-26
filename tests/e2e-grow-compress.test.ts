@@ -83,7 +83,7 @@ function startMockChatRelay(state: RelayState): http.Server {
                 state.lastDemandBytes = bytes;
                 state.sinceDemand = 0;
                 state.compressCalls++;
-                const from = range[0]!;
+                const from = range[Math.max(0, range.length - 5)]!;
                 const to = range[range.length - 1]!;
                 res.write(
                     sseLine({
