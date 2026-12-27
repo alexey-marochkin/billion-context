@@ -137,6 +137,31 @@ test("DSH: холодный полный повтор при той же мод�
     assert.equal(runs, 1);
 });
 
+test("DSH: повтор только при переполнении, один раз на шаг для обоих контрактов", async () => {
+    const config = { provider: "chatgpt-codex", model: "astra" };
+    const events = new Map<string, (raw: unknown, next: () => unknown) => unknown>();
+    const messages = [old, { role: "assistant", content: [text("ответ")] }, latest];
+    const nodes = messages.map((_, seq) => ({ seq, tokens: 30000 }));
+    const session = { id: "test", surface: { replaceGeneration: 0 }, requestHeader: () => ({ config }),
+        deriveEventMessage: (seq: number) => messages[seq], eventAt: (seq: number) => seq };
+    const meter = { measure: () => ({ nodes, totalTokens: session.surface.replaceGeneration ? 30000 : 90000 }) };
+    const engine = { compactRegion: () => { session.surface.replaceGeneration++; } };
+    registerHandoff({ get: key => key === "tokenMeter" ? meter : key === "compaction" ? engine : undefined,
+        on: (name, fn) => { events.set(name, fn); } }, async () => ({ contextWindow: 100000 }),
+        async () => "test", new WeakMap(), () => {}, async () => true);
+    const step = { agent: { session }, turn: 1, step: 1, signal: new AbortController().signal, config };
+    const failure = { code: "CONTEXT_WINDOW_EXCEEDED" };
+    const finish = (reason: unknown) => events.get("agent/request-finish")!({ ...step, reason }, () => "next");
+    for (const reason of [{ kind: "stop" }, { kind: "aborted", failure }, { kind: "error", failure: { code: "RATE_LIMIT" } }]) {
+        assert.equal(await finish(reason), "next");
+    }
+    assert.equal(session.surface.replaceGeneration, 0);
+    assert.deepEqual(await finish({ kind: "error", failure }), { kind: "retry" });
+    assert.equal(await finish({ kind: "error", failure }), "next");
+    assert.equal(await events.get("agent/request-error")!({ ...step, failure }, () => "next"), "next");
+    assert.equal(session.surface.replaceGeneration, 1);
+});
+
 test("DSH: разрез UTF-8 восстанавливает исходное содержимое и не превышает байтовый бюджет", () => {
     const input = "абвг🧑‍💻終".repeat(20000);
     const blocks = splitBytes(input, 134000);

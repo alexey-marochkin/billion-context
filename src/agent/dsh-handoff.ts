@@ -362,11 +362,11 @@ export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary
         }
         return result;
     }, { prepend: true });
-    ctx.on?.("agent/request-error", async (raw: unknown, next: () => unknown) => {
-        const step = raw as Step & { failure?: { code: string } };
+    // У старого и нового событий общий лимит повторов на шаг.
+    async function recover(step: Step, code: string | undefined, next: () => unknown) {
         const session = step.agent?.session;
         const key = `${step.turn}:${step.step}`;
-        if (!session || step.failure?.code !== "CONTEXT_WINDOW_EXCEEDED" || step.signal.aborted || recovered.get(session) === key) return next();
+        if (!session || code !== "CONTEXT_WINDOW_EXCEEDED" || step.signal.aborted || recovered.get(session) === key) return next();
         recovered.set(session, key);
         try {
             if (await run(step, [], true)) return { kind: "retry" };
@@ -375,6 +375,15 @@ export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary
             log(`DSH overflow: no retry (${error instanceof Error ? error.name : "failure"})`);
         }
         return next();
+    }
+    ctx.on?.("agent/request-error", async (raw: unknown, next: () => unknown) => {
+        const step = raw as Step & { failure?: { code: string } };
+        return recover(step, step.failure?.code, next);
+    }, { prepend: true });
+    ctx.on?.("agent/request-finish", async (raw: unknown, next: () => unknown) => {
+        const attempt = raw as Omit<Step, "modelSelection"> & { config: Route; reason?: { kind: string; failure?: { code: string } } };
+        if (attempt.reason?.kind !== "error") return next();
+        return recover({ ...attempt, modelSelection: attempt.config }, attempt.reason.failure?.code, next);
     }, { prepend: true });
     return checked;
 }
