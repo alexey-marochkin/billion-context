@@ -45,6 +45,13 @@ export const WIRE_RULES: readonly WireRule[] = [
         provenance: "OpenAI openai-node v6.26.0 requires content_index in ResponseTextDeltaEvent/ResponseTextDoneEvent/ResponseContentPartAddedEvent/ResponseContentPartDoneEvent (https://github.com/openai/openai-node/blob/v6.26.0/src/resources/responses/responses.ts); ResponseStream indexes output.content[event.content_index] (https://github.com/openai/openai-node/blob/v6.26.0/src/lib/responses/ResponseStream.ts). Reproduced against that official SDK: bili's synthesized messages, legacy stream-error completions and filtered text tails omitted indices, so finalResponse() rejected with 'missing content at index undefined'. Gates exercise the actual SDK in proxy/plugin paths and the emitted error frames; the fake validates its outgoing SSE frames with the same constraint.",
     },
     {
+        id: "WC-027",
+        wire: "responses",
+        lane: "codex",
+        summary: "Подписочный Codex требует явный store:false независимо от локального журнала и транспорта.",
+        provenance: "DSH Desktop 0.3.0-rc.5, pi-ai 1.9.0, chatgpt.com/backend-api/codex/responses: HTTP 400 Store must be set to false; повторено на WS и SSE.",
+    },
+    {
         id: "WC-017",
         wire: "responses",
         lane: "codex",
@@ -696,11 +703,12 @@ export function validateResponsesWsCreate(body: unknown): string[] {
 
 /** WC-017 on a codex-lane create frame: stream:true is REQUIRED (the client's request
  *  struct declares it without skip_serializing_if) — the inverse of WC-013's opencode lane. */
-export function validateCodexResponsesWsCreate(body: unknown): string[] {
+export function validateCodexResponsesWsCreate(body: unknown, subscription = false): string[] {
     if (!isPlainObject(body) || body.type !== "response.create") return ["WC-017: expected response.create WebSocket event"];
     const out: string[] = [];
     if (body.stream !== true) out.push("WC-017: codex response.create must carry stream:true — required field in the codex WS request struct; dropping it made chatgpt.com answer with a zero-output completed turn (#3063)");
     if (body.background !== undefined) out.push("WC-017: codex response.create must not carry background");
+    if (subscription && body.store !== false) out.push("WC-027: Store must be set to false");
     return out;
 }
 

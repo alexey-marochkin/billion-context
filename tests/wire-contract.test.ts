@@ -392,6 +392,7 @@ test("wire-contract ledger: every lane-scoped rule has a live enforcement clause
     const laneProbes: Array<{ ruleId: string; validate: (body: unknown) => string[]; body: unknown }> = [
         { ruleId: "WC-026", validate: validateResponsesContentIndex, body: { type: "response.output_text.delta", output_index: 0, delta: "x" } },
         { ruleId: "WC-017", validate: validateCodexResponsesWsCreate, body: { type: "response.create", input: [] } },
+        { ruleId: "WC-027", validate: body => validateCodexResponsesWsCreate(body, true), body: { type: "response.create", stream: true, store: true, input: [] } },
         // WC-019/020/021 are the Vertex Anthropic lane (lane: "vertex-anthropic") — the wire rules that
         // hold only on that lane, so the shared anthropic validator must not carry them. WC-019 is
         // body-level; WC-020 is path-level (its clause is the parser returning null, which the fake

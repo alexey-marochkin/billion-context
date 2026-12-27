@@ -66,7 +66,7 @@ import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScr
 import { INLINE_ORIGIN } from "./inline-origin.js";
 import { installInlineTransport } from "./pi-inline.js";
 import { getInlineEngine } from "./inline-engine-ref.js";
-import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, routedBiliModelUrl, setDeclaredModelEndpoints, withTimeout, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
+import { ACTIVE_STATE_SEQ, bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, routedBiliModelUrl, setDeclaredModelEndpoints, withTimeout, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
@@ -2521,6 +2521,13 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // inline mode). register.base ?? state.origin mirrors the relay's base
     // resolution.
     configureSessionGate({ getBase: () => register.base ?? state.origin });
+    // Провайдер проверяет маршрут в той же области llm/stream, что и перехватчик. Не меняем session-id и ключ кэша.
+    state.dshRoute = (sid) => {
+        const scope = dispatchScope.getStore();
+        if (!scope || scope.hostSid !== sid || scope.purpose || !gateAllowsSession(sid) || !register.toolsReady || !state.origin) return undefined;
+        const generation = (globalThis as Record<symbol, unknown>)[ACTIVE_STATE_SEQ];
+        return JSON.stringify([generation, originGen, state.origin, scope.sid]);
+    };
 
     // #3380: a fresh activation starts a clean registration cycle — stale
     // failure bookkeeping from the previous context must not carry over
@@ -3372,6 +3379,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // the header alone and keys declared main traffic on the raw session
         // id (no persona-order ladder); the sentinel itself is not a side.
         const declaredPurpose = attr.purpose ?? "conversation";
+        if (!attr.purpose && dispatchScope.getStore()?.route?.provider === "chatgpt-codex") headers["x-bili-plugin-agent"] = "main";
         const purposeHeader = asciiHeaderValue(declaredPurpose);
         if (purposeHeader !== undefined) headers["x-bili-plugin-purpose"] = purposeHeader;
         // #3370: the incremental-turn marker (and, since #3329, the turn id)

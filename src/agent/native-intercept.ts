@@ -47,6 +47,8 @@ export interface NativeInterceptState {
     /** Proxy origin ("http://127.0.0.1:PORT") once the bootstrap resolved.
      *  Written by the owner (pi-native.ts); read synchronously on each call. */
     origin: string | undefined;
+    /** Ключ поколения прокси в контексте вызова DSH. Нет ключа — соединение этого чата не переиспользуем как проксируемое. */
+    dshRoute?: (sessionId: string) => string | undefined;
     /** Origin the WS wrapper should rewrite codex Responses URLs to, when it
      *  differs from `origin`. Inline mode (#3278 follow-up): `origin` is the
      *  never-dialable pseudo-origin, so the WS lane needs the loopback bridge

@@ -4,8 +4,12 @@ import { isRenderedSummaryMessage } from "acp-kernel";
 import { systemToUser } from "./util.js";
 
 const responsesPartBinding = Symbol("responsesPartBinding");
+const responsesSlotBinding = Symbol("responsesSlotBinding");
 type PartBoundMessage = CoreMessage & {
-    [responsesPartBinding]?: { source: ResponseInputItem; part: ResponseContentPart; sourceId: string };
+    [responsesPartBinding]?: { source: ResponseInputItem; part: ResponseContentPart; sourceMsg: BiliMessage };
+};
+type SlotBoundMessage = CoreMessage & {
+    [responsesSlotBinding]?: number;
 };
 
 export function responsesToolImageParts(item: unknown): ResponseContentPart[] | undefined {
@@ -32,21 +36,32 @@ function outputText(parts: ResponseContentPart[]): string {
 
 export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?: { egressPlaneOn?: boolean }): ResponsesProjection {
     const projection = responsesToCore(body, opts);
-    // The layout supplies exact source ownership, including duplicate images.
-    // Keep it on the core while it survives rendering; never guess ownership
-    // later from text equality or the first image in a multipart carrier.
-    const byId = new Map(projection.msgs.map(message => [message.id, message]));
+    if (projection.stringInput && projection.msgs[0] && isIdlessCoreId(projection.msgs[0].id)) {
+        (projection.msgs[0] as SlotBoundMessage)[responsesSlotBinding] = 0;
+    }
+    // The layout supplies exact source ownership, including duplicate images
+    // and id-less egress cores (#8949 "" birth handles). Bind positionally by
+    // layout cursor so empty ids never collide in a Map; only id-less cores
+    // need the slot symbol (non-egress projections stay deepEqual to kernel).
+    let msgOffset = 0;
     for (const slot of projection.layout) {
+        const count = slot.coreIds?.length ?? (slot.coreId !== undefined ? 1 : 0);
+        if (count === 0) continue;
+        const slotMsgs = projection.msgs.slice(msgOffset, msgOffset + count);
+        for (let i = 0; i < slotMsgs.length; i++) {
+            if (isIdlessCoreId(slotMsgs[i]!.id)) {
+                (slotMsgs[i] as SlotBoundMessage)[responsesSlotBinding] = msgOffset + i;
+            }
+        }
+        msgOffset += count;
         const source = slot.original;
         if (source.role !== "user" || !Array.isArray(source.content)) continue;
         const parts = source.content as ResponseContentPart[];
         if (!parts.every(part => part.type === "input_image" || part.type === "input_text" || part.type === "output_text")) continue;
         const emitted = parts.filter(part => part.type === "input_image" || (typeof part.text === "string" && part.text.length > 0));
-        const ids = slot.coreIds ?? (slot.coreId ? [slot.coreId] : []);
-        if (ids.length !== emitted.length) continue;
-        ids.forEach((id, index) => {
-            const message = byId.get(id) as PartBoundMessage | undefined;
-            if (message) message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
+        if (slotMsgs.length !== emitted.length) continue;
+        slotMsgs.forEach((message, index) => {
+            (message as PartBoundMessage)[responsesPartBinding] = { source, part: emitted[index]!, sourceMsg: message };
         });
     }
     for (const message of projection.msgs) {
@@ -152,6 +167,223 @@ function boundCarrier(messages: PartBoundMessage[]): ResponseInputItem {
     return unchanged ? source : { type: "message", role: "user", content: parts };
 }
 
+function isIdlessCoreId(id: string | undefined): boolean {
+    return id === "" || (id !== undefined && id.startsWith("#p"));
+}
+
+// Перепривязывает слоты проекции к выданным серверным r<rid> до чтения из журнала потока.
+export function rebindResponsesProjection(projection: ResponsesProjection, stampedMsgs: readonly BiliMessage[]): ResponsesProjection {
+    if (stampedMsgs.length !== projection.msgs.length) return projection;
+    if (projection.stringInput) {
+        const msg = stampedMsgs[0];
+        if (!msg || isIdlessCoreId(msg.id)) return projection;
+        return {
+            ...projection,
+            msgs: [{ ...projection.msgs[0]!, id: msg.id }],
+            stringInput: { ...projection.stringInput, coreId: msg.id },
+        };
+    }
+    if (!projection.msgs.some((m, i) => m.id !== stampedMsgs[i]!.id && !isIdlessCoreId(stampedMsgs[i]!.id))) return projection;
+    const msgs = projection.msgs.map((m, i) => {
+        const nextId = stampedMsgs[i]!.id;
+        return !isIdlessCoreId(nextId) && m.id !== nextId ? { ...m, id: nextId } : m;
+    });
+    let offset = 0;
+    const layout = projection.layout.map((slot) => {
+        const count = slot.coreIds?.length ?? (slot.coreId !== undefined ? 1 : 0);
+        if (count === 0) return slot;
+        const ids = msgs.slice(offset, offset + count).map((m) => m.id);
+        offset += count;
+        if (isIdlessCoreId(ids[0])) return slot;
+        return {
+            ...slot,
+            coreId: ids[0],
+            ...(ids.length > 1 ? { coreIds: ids } : {}),
+        };
+    });
+    return { ...projection, msgs, layout };
+}
+
+// Согласует пустые идентификаторы рождения (#8949) с выжившими сообщениями, чтобы свёрнутые слоты не дублировались.
+function reconcileIdlessProjection(
+    projection: ResponsesProjection,
+    messages: CoreMessage[],
+): { projection: ResponsesProjection; messages: CoreMessage[] } {
+    if (projection.stringInput) {
+        if (!isIdlessCoreId(projection.stringInput.coreId)) return { projection, messages };
+        const hitIdx = messages.findIndex((m) => (m as SlotBoundMessage)[responsesSlotBinding] === 0);
+        const idx = hitIdx >= 0 ? hitIdx : (messages.length === 1 && projection.msgs.length === 1 ? 0 : -1);
+        if (idx < 0) {
+            return {
+                projection: {
+                    ...projection,
+                    msgs: projection.msgs.map((m) => ({ ...m, id: "__bili_retired_0" })),
+                    stringInput: { ...projection.stringInput, coreId: "__bili_retired_0" },
+                },
+                messages,
+            };
+        }
+        const hit = messages[idx]!;
+        const id = !isIdlessCoreId(hit.id) ? hit.id : "__bili_ephemeral_0";
+        const nextMessages = hit.id === id ? messages : messages.map((m, i) => (i === idx ? { ...m, id } : m));
+        return {
+            projection: {
+                ...projection,
+                msgs: [{ ...projection.msgs[0]!, id }],
+                stringInput: { ...projection.stringInput, coreId: id },
+            },
+            messages: nextMessages,
+        };
+    }
+    if (!projection.layout.some((slot) => slot.coreId !== undefined && isIdlessCoreId(slot.coreId))
+        && !projection.msgs.some((m) => isIdlessCoreId(m.id))) {
+        return { projection, messages };
+    }
+    const bySlot = new Map<number, { msg: CoreMessage; index: number }>();
+    messages.forEach((msg, index) => {
+        const slotIdx = (msg as SlotBoundMessage)[responsesSlotBinding];
+        if (slotIdx !== undefined && !bySlot.has(slotIdx)) bySlot.set(slotIdx, { msg, index });
+    });
+    if (bySlot.size === 0 && messages.length === projection.msgs.length) {
+        messages.forEach((msg, index) => bySlot.set(index, { msg, index }));
+    }
+    let nextMessages = messages;
+    let copiedMessages = false;
+    const msgs = projection.msgs.map((src, k) => {
+        const hit = bySlot.get(k);
+        if (!hit) return { ...src, id: `__bili_retired_${k}` };
+        const id = !isIdlessCoreId(hit.msg.id) ? hit.msg.id : `__bili_ephemeral_${k}`;
+        if (hit.msg.id !== id) {
+            if (!copiedMessages) {
+                nextMessages = [...messages];
+                copiedMessages = true;
+            }
+            nextMessages[hit.index] = { ...hit.msg, id };
+        }
+        return src.id === id ? src : { ...src, id };
+    });
+    let offset = 0;
+    const layout = projection.layout.map((slot) => {
+        const count = slot.coreIds?.length ?? (slot.coreId !== undefined ? 1 : 0);
+        if (count === 0) return slot;
+        const ids = msgs.slice(offset, offset + count).map((m) => m.id);
+        offset += count;
+        return {
+            ...slot,
+            coreId: ids[0],
+            ...(ids.length > 1 ? { coreIds: ids } : {}),
+        };
+    });
+    return { projection: { ...projection, msgs, layout }, messages: nextMessages };
+}
+
+function patchSeedTextParts(parts: ResponseContentPart[], text: string): ResponseContentPart[] {
+    const textIndexes = parts.flatMap((part, index) => (part.type === "input_text" || part.type === "output_text" ? [index] : []));
+    if (textIndexes.length === 0) return [{ type: "input_text", text }, ...parts];
+    const first = textIndexes[0];
+    const remaining = new Set(textIndexes.slice(1));
+    const out: ResponseContentPart[] = [];
+    for (let index = 0; index < parts.length; index++) {
+        const part = parts[index];
+        if (!part || remaining.has(index)) continue;
+        out.push(index === first ? { ...part, text } : part);
+    }
+    return out;
+}
+
+function seedItemForProjection(message: BiliMessage, customToolCallIds: Set<string>): ResponseInputItem {
+    const toolImg = rebuildToolImages(message);
+    if (toolImg) return toolImg;
+    const raw = message.rawResponsesItem as ResponseInputItem | undefined;
+    if (raw) {
+        if (raw.type === "message") {
+            const content = typeof raw.content === "string"
+                ? (message.text ?? "")
+                : Array.isArray(raw.content)
+                    ? patchSeedTextParts(raw.content as ResponseContentPart[], message.text ?? "")
+                    : (message.text ?? "");
+            return { ...raw, content } as ResponseInputItem;
+        }
+        if (raw.type === "function_call_output" || raw.type === "custom_tool_call_output") {
+            return {
+                ...raw,
+                ...(message.toolCallId !== undefined ? { call_id: message.toolCallId } : {}),
+                output: message.text ?? "",
+            } as ResponseInputItem;
+        }
+        if (raw.type === "function_call" && message.toolCallId !== undefined) {
+            return {
+                ...raw,
+                name: message.toolName ?? String(raw.name ?? "unknown"),
+                call_id: message.toolCallId,
+                arguments: message.text ?? "",
+            } as ResponseInputItem;
+        }
+        return raw;
+    }
+    const generated = coreToResponses([message], customToolCallIds);
+    return generated[0] ?? ({ type: "message", role: message.role === "assistant" ? "assistant" : "user", content: message.text ?? "" } as ResponseInputItem);
+}
+
+// Собирает полную проекцию для инкрементального хода из преамбулы, записей журнала и хвоста.
+export function buildIncrementalResponsesProjection(opts: {
+    leadItems: readonly unknown[];
+    instructions: unknown;
+    seed: readonly BiliMessage[];
+    tailArray: readonly unknown[];
+    assembledCore: readonly CoreMessage[];
+    egressPlaneOn: boolean;
+}): { projection: ResponsesProjection; msgs: BiliMessage[] } {
+    const headProj = responsesToCoreWithToolImages(
+        {
+            ...(typeof opts.instructions === "string" ? { instructions: opts.instructions } : {}),
+            input: opts.leadItems as ResponseInputItem[],
+        },
+        { egressPlaneOn: opts.egressPlaneOn },
+    );
+    const sentinel: ResponseInputItem = { type: "message", role: "user", content: "." };
+    const tailProj = responsesToCoreWithToolImages(
+        { input: [sentinel, ...(opts.tailArray as ResponseInputItem[])] },
+        { egressPlaneOn: opts.egressPlaneOn },
+    );
+    const customToolCallIds = new Set<string>([...headProj.customToolCallIds, ...tailProj.customToolCallIds]);
+    for (const m of opts.seed) {
+        const raw = m.rawResponsesItem as { type?: unknown; call_id?: unknown } | undefined;
+        if ((raw?.type === "custom_tool_call" || raw?.type === "custom_tool_call_output") && typeof raw.call_id === "string") {
+            customToolCallIds.add(raw.call_id);
+        }
+    }
+    const seedMsgs = opts.seed.map((m) => ({ ...m }));
+    const seedLayout = seedMsgs.map((m) => ({
+        original: seedItemForProjection(m, customToolCallIds),
+        coreId: m.id,
+    }));
+    const rawTailMsgs = tailProj.msgs.slice(1);
+    const tailLayout = tailProj.layout.slice(1);
+    const tailMsgs = rawTailMsgs.map((m, idx) => {
+        const assembled = opts.assembledCore[seedMsgs.length + idx] as BiliMessage | undefined;
+        if (assembled?.wireIndex !== undefined && m.wireIndex !== assembled.wireIndex) {
+            m.wireIndex = assembled.wireIndex;
+        }
+        return m;
+    });
+    const msgs = [...seedMsgs, ...tailMsgs];
+    msgs.forEach((m, idx) => {
+        (m as SlotBoundMessage)[responsesSlotBinding] = idx;
+    });
+    const headUntracked = headProj.layout.filter((slot) => slot.coreId === undefined);
+    const projection: ResponsesProjection = {
+        msgs,
+        systemParts: headProj.systemParts,
+        preamble: [...headProj.preamble, ...tailProj.preamble],
+        customToolCallIds,
+        layout: [...headUntracked, ...seedLayout, ...tailLayout],
+        droppedReasoning: headProj.droppedReasoning + tailProj.droppedReasoning,
+        ...(headProj.headRole ? { headRole: headProj.headRole } : {}),
+    };
+    return { projection, msgs };
+}
+
 function boundProjection(projection: ResponsesProjection, messages: CoreMessage[]): ResponsesProjection {
     const runs = new Map<ResponseInputItem, PartBoundMessage[][]>();
     let previous: PartBoundMessage | undefined;
@@ -168,17 +400,16 @@ function boundProjection(projection: ResponsesProjection, messages: CoreMessage[
         runs.set(binding.source, groups);
         previous = bound;
     }
-    const sources = new Map(projection.msgs.map(message => [message.id, message]));
     const replaced = new Set<string>();
     const rebound: BiliMessage[] = [];
     const layout = projection.layout.flatMap(slot => {
         const groups = runs.get(slot.original);
         if (!groups) return [slot];
-        for (const id of slot.coreIds ?? (slot.coreId ? [slot.coreId] : [])) replaced.add(id);
+        for (const id of slot.coreIds ?? (slot.coreId !== undefined ? [slot.coreId] : [])) replaced.add(id);
         return groups.map(group => {
             for (const message of group) {
-                const source = sources.get(message[responsesPartBinding]!.sourceId);
-                if (source) rebound.push({ ...source, id: message.id, text: message.text });
+                const source = message[responsesPartBinding]!.sourceMsg;
+                rebound.push({ ...source, id: message.id, text: message.text });
             }
             const ids = group.map(message => message.id);
             return { original: boundCarrier(group), coreId: ids[0], ...(ids.length > 1 ? { coreIds: ids } : {}) };
@@ -191,8 +422,9 @@ function boundProjection(projection: ResponsesProjection, messages: CoreMessage[
 }
 
 export function patchResponsesInputWithToolImages(projection: ResponsesProjection, messages: CoreMessage[]): string | ResponseInputItem[] {
-    const voiced = systemToUser(messages, (m) => isRenderedSummaryMessage(m));
-    const input = patchResponsesInput(boundProjection(projection, voiced), voiced);
+    const voicedRaw = systemToUser(messages, (m) => isRenderedSummaryMessage(m));
+    const { projection: alignedProj, messages: voiced } = reconcileIdlessProjection(projection, voicedRaw);
+    const input = patchResponsesInput(boundProjection(alignedProj, voiced), voiced);
     if (typeof input === "string") return input;
     const byOriginal = new Map<unknown, ResponseInputItem>();
     const byCall = new Map<string, ResponseInputItem>();

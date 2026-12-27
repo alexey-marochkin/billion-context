@@ -282,6 +282,8 @@ export interface WireLaneAdapter {
     relayOutbound?(a: RelayOutboundArgs): LaneRelayDecision | undefined;
     // — the two conversions —
     toCore(parsed: unknown, opts: { egressPlaneOn: boolean }): { msgs: BiliMessage[]; systemText: string; laneState?: unknown };
+    incrToCore?(view: IncrAssembledView, parsed: Record<string, unknown>, opts: { egressPlaneOn: boolean }): { msgs: BiliMessage[]; systemText: string; laneState?: unknown };
+    rebindLaneState?(laneState: unknown, stampedMsgs: BiliMessage[]): unknown;
     toWire(a: ToWireArgs): Record<string, unknown>;
     // — protocol-specific construction (not orchestration) —
     buildTools(a: BuildToolsArgs): unknown[] | undefined;

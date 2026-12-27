@@ -34,6 +34,14 @@
 import { getStore } from "../persist.js";
 import type { Session } from "../session.js";
 
+// Контракт подписки задаёт адрес, а не имя модели. У совместимого шлюза требуем также признаки Codex.
+export function isSubscriptionResponses(destination: string, headers?: Record<string, string | string[] | undefined>): boolean {
+    if (!URL.canParse(destination)) return false;
+    const url = new URL(destination);
+    return url.hostname === "chatgpt.com" || (url.pathname === "/backend-api/codex/responses" &&
+        !!headers?.["chatgpt-account-id"] && headers.originator === "pi");
+}
+
 // ---------------------------------------------------------------------------
 // Fold re-anchor flag (session_ext) — mirrors threads-lane.ts
 // THREADS_REANCHOR_KEY. Stamped true by the fold writer (plugin.ts); cleared by

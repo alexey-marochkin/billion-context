@@ -758,12 +758,14 @@ class DiscardController {
     private lastMs: Array<{ start: number; end: number }> = [];
 
     private readonly arrayKey: string;
-    private readonly pinLeading: boolean; // openai: bodySystemText reads the leading run
+    private readonly pinLeading: boolean; // openai/responses: bodySystemText reads the leading head run
+    private readonly allowLeadingTooling: boolean; // responses: additional_tools / mcp_list_tools keep head open
     private readonly serverReplyRole: string; // mirror anchorElementIsServerReply
 
     constructor(protocol: WireProtocol, identityHeaderKnown: boolean) {
         this.arrayKey = incrArrayKey(protocol);
-        this.pinLeading = protocol === "openai";
+        this.pinLeading = protocol === "openai" || protocol === "responses";
+        this.allowLeadingTooling = protocol === "responses";
         // Reviewer A B1 class 4 / fix (c): only slide onto elements the probe
         // would accept as an anchor - an anchor quoted inside a user element
         // (pasted transcripts, side-request context) must never trigger a
@@ -971,9 +973,14 @@ class DiscardController {
             const raw = this.readRetained(span.start, span.end - span.start);
             if (raw === null) { this.pinSpan(span.start, span.end); this.runEnded = true; return; }
             let role: unknown;
+            let type: unknown;
             try {
                 const el: unknown = JSON.parse(raw.toString("utf8"));
-                role = el !== null && typeof el === "object" && "role" in el ? (el as Record<string, unknown>).role : undefined;
+                if (el !== null && typeof el === "object") {
+                    const rec = el as Record<string, unknown>;
+                    role = rec.role;
+                    type = rec.type;
+                }
             } catch {
                 // MAJOR-4: PIN the unparseable element before ending the run.
                 // Without the pin a later slide would discard it, and
@@ -985,7 +992,9 @@ class DiscardController {
                 this.runEnded = true;
                 return;
             }
-            if (role === "system" || role === "developer") {
+            const isSysDev = (!this.allowLeadingTooling || type === undefined || type === "message") && (role === "system" || role === "developer");
+            const isHeadTooling = this.allowLeadingTooling && (type === "additional_tools" || type === "mcp_list_tools");
+            if (isSysDev || isHeadTooling) {
                 this.pinSpan(span.start, span.end);
                 this.roleChecked++;
             } else {

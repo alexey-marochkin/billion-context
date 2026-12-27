@@ -208,9 +208,13 @@ export interface IncrProbeHit {
     /** The CURRENT body system prompt (what the client sent this turn), decoded
      *  in the probe. The incr arm serves THIS, not the ledger's system row
      *  (the previous turn's post-injection outbound) — see extractBodySystemText.
-     *  anthropic/responses keep their live system in their own prepare leg and
-     *  ignore this. */
+     *  anthropic keeps its live system in its own prepare leg and ignores this. */
     readonly bodySystemText: string;
+    /** Leading head elements decoded for responses (additional_tools, mcp_list_tools,
+     *  and leading system/developer messages) so full outbound projection and tool
+     *  surface detection preserve current declarations. */
+    readonly leadItems?: readonly unknown[];
+    readonly leadPreamble?: readonly unknown[];
     /** #9214: Claude Code threads CONTINUE marker. A threads body carries NO
      *  <bili-anchor> (the client never echoes bili's anchor), so the anchor
      *  fields above are dummies and assembleThreadsView ignores them. The tail
@@ -314,12 +318,13 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
  *  live system in their own prepare leg and ignore this. Returns null when the
  *  decode is UNCERTAIN (a leading element fails to parse) — the caller then
  *  rejects to the legacy full parse rather than serve a wrong system. */
-function extractBodySystemText(
+function extractBodyLead(
     protocol: WireProtocol,
     body: IncrBodySource,
     messageSpans: readonly RawSpan[],
     synth: Record<string, unknown>,
-): string | null {
+    anchorIndex: number,
+): { systemText: string; leadItems?: unknown[]; leadPreamble?: unknown[] } | null {
     if (protocol === "openai") {
         const leadSpans: RawSpan[] = [];
         for (const span of messageSpans) {
@@ -341,11 +346,11 @@ function extractBodySystemText(
                 break;
             }
         }
-        if (leadSpans.length === 0) return "";
+        if (leadSpans.length === 0) return { systemText: "" };
         const leadMsgs = parseTailElements(body, leadSpans, "messages");
         if (leadMsgs === null) return null;
         try {
-            return openaiToCore({ messages: leadMsgs } as unknown as OpenAIRequestBody, { egressPlaneOn: true }).systemText;
+            return { systemText: openaiToCore({ messages: leadMsgs } as unknown as OpenAIRequestBody, { egressPlaneOn: true }).systemText };
         } catch {
             return null;
         }
@@ -356,20 +361,60 @@ function extractBodySystemText(
         // the wire index, so inline the same join — including the #9376
         // bare-string lift).
         const si = synth.systemInstruction as { parts?: Array<{ text?: unknown }> } | string | undefined;
-        if (typeof si === "string") return si;
+        if (typeof si === "string") return { systemText: si };
         const parts = si?.parts;
-        if (!Array.isArray(parts)) return "";
+        if (!Array.isArray(parts)) return { systemText: "" };
         const texts: string[] = [];
         for (const part of parts) {
             if (typeof part.text === "string" && part.text.length > 0) texts.push(part.text);
         }
-        return texts.join("\n\n");
+        return { systemText: texts.join("\n\n") };
     }
-    // anthropic + responses: the prepare leg keeps the live system
-    // (parsed.system / full-wire instructions), so this returns "" — lane-run
-    // still consumes it (clientSystem = coreOut.systemText), it is just empty
-    // for these two wires; the live head rides via the prepare leg, not the body.
-    return "";
+    if (protocol === "responses") {
+        const leadSpans: RawSpan[] = [];
+        for (let i = 0; i < anchorIndex && i < messageSpans.length; i++) {
+            const span = messageSpans[i]!;
+            let el: { role?: unknown; type?: unknown } | null;
+            try {
+                el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; type?: unknown } | null;
+            } catch (err) {
+                if (err instanceof DiscardedBodyError) break;
+                return null;
+            }
+            if (el === null || typeof el !== "object") break;
+            const isSysDev = (el.type === undefined || el.type === "message") && (el.role === "system" || el.role === "developer");
+            const isHeadTooling = el.type === "additional_tools" || el.type === "mcp_list_tools";
+            if (isSysDev || isHeadTooling) {
+                leadSpans.push(span);
+            } else {
+                break;
+            }
+        }
+        const leadItems = parseTailElements(body, leadSpans, "input");
+        if (leadItems === null) return null;
+        try {
+            const headProj = responsesToCoreWithToolImages(
+                {
+                    ...(typeof synth.instructions === "string" ? { instructions: synth.instructions } : {}),
+                    input: leadItems as never,
+                },
+                { egressPlaneOn: true },
+            );
+            const leadPreamble = leadItems.filter((item) => {
+                const t = item !== null && typeof item === "object" ? (item as { type?: unknown }).type : undefined;
+                return t === "additional_tools" || t === "mcp_list_tools";
+            });
+            return {
+                systemText: headProj.systemParts.join("\n\n"),
+                leadItems,
+                ...(leadPreamble.length > 0 ? { leadPreamble } : {}),
+            };
+        } catch {
+            return null;
+        }
+    }
+    // anthropic: the prepare leg keeps the live top-level parsed.system.
+    return { systemText: "" };
 }
 
 /** Binary-search the element span whose range contains `pos`. */
@@ -570,8 +615,8 @@ export function probeFromScan(opts: {
     // stale and double-inject). The body carries an anchor and may be truncated —
     // an undecodable system is a hard rejection, not a legacy fallthrough
     // (#9072-H1, rule 0).
-    const bodySystemText = extractBodySystemText(gate.protocol, body, view.messageSpans, synth);
-    if (bodySystemText === null) {
+    const bodyLead = extractBodyLead(gate.protocol, body, view.messageSpans, synth, anchorIndex);
+    if (bodyLead === null) {
         throw new IncrementalResendError(
             `incremental resend: probe rejected anchored body — body system text not extractable for protocol ${gate.protocol} (anchor rid ${anchorRid}); refusing silent full parse (#9072-H1)`,
         );
@@ -587,7 +632,9 @@ export function probeFromScan(opts: {
             body,
             imageProbeHit,
             protocol: gate.protocol,
-            bodySystemText,
+            bodySystemText: bodyLead.systemText,
+            ...(bodyLead.leadItems !== undefined ? { leadItems: bodyLead.leadItems } : {}),
+            ...(bodyLead.leadPreamble !== undefined ? { leadPreamble: bodyLead.leadPreamble } : {}),
         },
         synth,
     };
@@ -660,8 +707,10 @@ function convertTail(protocol: WireProtocol, tailArray: unknown[]): { msgs: Core
                 return { msgs: f.msgs, systemText: f.systemText };
             }
             case "responses": {
-                const f = responsesToCoreWithToolImages(frag as never, { egressPlaneOn: true });
-                return { msgs: f.msgs, systemText: f.systemParts.join("\n\n") };
+                // Страж закрывает sysDevHead: хвост после якоря может содержать mid-history developer (#4166).
+                const sentinel = { type: "message", role: "user", content: "." };
+                const f = responsesToCoreWithToolImages({ input: [sentinel, ...tailArray] } as never, { egressPlaneOn: true });
+                return { msgs: f.msgs.slice(1), systemText: "" };
             }
         }
     } catch {
@@ -682,6 +731,8 @@ export interface IncrAssembledView {
      *  from the upstream outbound). Other lanes use `core` directly. */
     readonly seed: CoreMessage[];
     readonly systemText: string;
+    readonly leadItems?: readonly unknown[];
+    readonly leadPreamble?: readonly unknown[];
     /** The decoded delta tail (raw wire elements, conversation array order).
      *  Lanes whose conversion yields more than {msgs, systemText} (anthropic's
      *  cacheControls, responses' layout/systemParts) re-derive those from this.
@@ -921,7 +972,7 @@ export function assembleIncrementalView(opts: {
     // the anchor was mis-placed — hard fail (no silent full-parse fallback).
     // openai and google surface it via systemText; anthropic via a system core
     // in msgs.
-    if (conv.systemText.trim() !== "" || conv.msgs.some((m) => m.role === "system")) {
+    if (conv.systemText.trim() !== "" || conv.msgs.some((m) => m.role === "system" && (m as { originalRole?: unknown }).originalRole === undefined)) {
         log("error", "[incr] delta tail carries system content — anchor mis-placed, hard fail");
         throw new IncrementalResendError("incremental resend: the delta tail carries system content — the rid anchor is mis-placed");
     }
@@ -941,6 +992,8 @@ export function assembleIncrementalView(opts: {
         core: [...seed, ...rekeyed],
         seed,
         systemText: hit.bodySystemText,
+        ...(hit.leadItems !== undefined ? { leadItems: hit.leadItems } : {}),
+        ...(hit.leadPreamble !== undefined ? { leadPreamble: hit.leadPreamble } : {}),
         tailArray,
         tailCount: tailSpans.length,
         seedCount: seed.length,

@@ -61,17 +61,25 @@ const VENDOR_CONVERSATION_KEY: Record<WireFormat, string> = {
 /** The length of the leading system/developer run in `conv` — the elements
  *  openai/responses keep INSIDE the conversation array as the system carrier
  *  (0 for anthropic/google, whose system is a top-level field the truncated
- *  body leaves untouched). Mirrors the run zipWireEntries skips, so the
- *  incremental body preserves the system exactly where the full body had it. */
+ *  body leaves untouched). On responses, head-neutral tooling declarations
+ *  (additional_tools / mcp_list_tools) keep the leading head open and must
+ *  survive truncation alongside the leading developer/system items. */
 function leadingSystemRunLen(conv: readonly unknown[], wire: WireFormat): number {
     if (wire !== "openai" && wire !== "responses") return 0;
     let lead = 0;
     while (lead < conv.length) {
         const m = conv[lead];
-        const role = m !== null && typeof m === "object" && !Array.isArray(m)
-            ? (m as Record<string, unknown>)["role"]
-            : undefined;
-        if (role !== "system" && role !== "developer") break;
+        if (m === null || typeof m !== "object" || Array.isArray(m)) break;
+        const rec = m as Record<string, unknown>;
+        const role = rec["role"];
+        if (wire === "openai") {
+            if (role !== "system" && role !== "developer") break;
+        } else {
+            const type = rec["type"];
+            const isSysDev = (type === undefined || type === "message") && (role === "system" || role === "developer");
+            const isHeadTooling = type === "additional_tools" || type === "mcp_list_tools";
+            if (!isSysDev && !isHeadTooling) break;
+        }
         lead += 1;
     }
     return lead;
@@ -237,7 +245,7 @@ export function createEnvelopeAttach(): EnvelopeAttach {
                 // which `{ ...payload }` keeps untouched. Everything BEFORE the
                 // anchor stays in the server's ledger (the seed); only
                 // [anchor + delta] crosses the wire.
-                const lead = leadingSystemRunLen(conv, wire);
+                const lead = Math.min(leadingSystemRunLen(conv, wire), cut);
                 newConv = [...conv.slice(0, lead), ...conv.slice(cut)];
             }
             client.markSent(sid);

@@ -66,8 +66,10 @@ import { anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, compu
 import type { WireProtocol } from "../util.js";
 import { FORCE_TEXT_PROTOCOL, injectGoogleTool, injectOpenaiTool, injectResponsesTool, injectTool } from "./inject.js";
 import {
+    buildIncrementalResponsesProjection,
     mergeAdjacentConfigurationUpdates,
     patchResponsesInputWithToolImages as patchResponsesInput,
+    rebindResponsesProjection,
     responsesToCoreWithToolImages as responsesToCore,
 } from "../responses-tool-output.js";
 import { repairResponsesAssistantOrdering } from "./responses-ordering.js";
@@ -88,7 +90,7 @@ import type { ProxyOptions } from "../config.js";
 import { effectivePromptCacheRouting } from "../config.js";
 import { pckKeyAbated } from "../pck-probe.js";
 import { resolveThreadsRelay } from "./threads-lane.js";
-import { resolveResponsesRelay, resolveResponsesDelta } from "./responses-delta-lane.js";
+import { isSubscriptionResponses, resolveResponsesRelay, resolveResponsesDelta } from "./responses-delta-lane.js";
 import { usageGradeInputBaseline, warnAnthropicThinkingPairs, warnReasoningPairs, warnResponsesReasoningPairs } from "../server.js";
 import type { Prepared } from "../server.js";
 import type { BuildToolsArgs, CacheMarksArgs, DecideSideBodyArgs, LanePreparedExtra, LaneRelayDecision, RelayOutboundArgs, ToWireArgs, WireLaneAdapter } from "./lane-runtime.js";
@@ -600,10 +602,37 @@ const responsesAdapter: WireLaneAdapter = {
         };
     },
 
+    incrToCore(view, parsed, opts) {
+        const built = buildIncrementalResponsesProjection({
+            leadItems: view.leadItems ?? [],
+            instructions: parsed.instructions,
+            seed: view.seed as BiliMessage[],
+            tailArray: view.tailArray,
+            assembledCore: view.core,
+            egressPlaneOn: opts.egressPlaneOn,
+        });
+        return {
+            msgs: built.msgs,
+            systemText: view.systemText,
+            laneState: { projection: built.projection, originalMessages: built.msgs } satisfies ResponsesLaneState,
+        };
+    },
+
+    rebindLaneState(laneState, stampedMsgs) {
+        const st = laneState as ResponsesLaneState | undefined;
+        if (!st) return laneState;
+        const projection = rebindResponsesProjection(st.projection, stampedMsgs);
+        return {
+            projection,
+            originalMessages: stampedMsgs.length === st.originalMessages.length ? stampedMsgs : st.originalMessages,
+        } satisfies ResponsesLaneState;
+    },
+
     toWire(a: ToWireArgs): Record<string, unknown> {
         const laneState = a.laneState as ResponsesLaneState | undefined;
         const projection = laneState?.projection;
         const src = a.parsed as Record<string, unknown>;
+        const subscription = isSubscriptionResponses(a.billingUpstream ?? a.upstreamOrigin, a.headers);
         // #9382: responses delta lane — on CONTINUE, render only the
         // ledger-derived delta (the new items past the seed) and reference the
         // observed upstream response id (previous_response_id). The conversation
@@ -621,7 +650,8 @@ const responsesAdapter: WireLaneAdapter = {
         // carries no head at all, and the upstream chain cannot hold a digest
         // it has never seen.
         const sections = filterAbsentSummaries(readCodexHeadSections(a.session), a.core);
-        const delta = sections.length > 0 ? undefined : a.relay?.tailDelta;
+        // Ссылка подписки действует только в породившем её сокете. Транспорт сам сверит полный префикс.
+        const delta = subscription || sections.length > 0 ? undefined : a.relay?.tailDelta;
         const isContinue = delta?.mode === "continue" && delta.tailFrom !== undefined;
         // #9121 ordering repair: re-mint the OUTBOUND-ONLY turn separators
         // against the original wire core (the record leg booked the pre-repair
@@ -696,7 +726,10 @@ const responsesAdapter: WireLaneAdapter = {
         // chain onto a response the proxy just decided to abandon. So the
         // ACP_KEEP_RESPONSE_ID knob does NOT apply to delta-lane turns; it only
         // governs the full protocol (delta lane inactive).
-        if (delta !== undefined) {
+        if (subscription) {
+            body.store = false;
+            delete body.previous_response_id;
+        } else if (delta !== undefined) {
             if (isContinue && delta.previousResponseId !== undefined) {
                 body.previous_response_id = delta.previousResponseId;
             } else {
@@ -707,14 +740,8 @@ const responsesAdapter: WireLaneAdapter = {
             if (chainWarn) a.log("warn", `[${a.session.id}] ${chainWarn}`);
             delete body.previous_response_id;
         }
-        // #9382: under the egress plane the responses protocol may chain via
-        // previous_response_id (the delta lane), which requires the upstream to
-        // persist the referenced response. Clients that send store=false (e.g.
-        // codex) would 404 on the chain ("Response with id ... not found").
-        // Force store=true so the response a later delta CONTINUE references is
-        // persisted. The client receives its response unchanged; only upstream
-        // storage is enabled.
-        if (egressPlaneGateOn()) body.store = true;
+        // #9404: сохранённая цепочка SGLang и других обычных Responses-маршрутов.
+        if (!subscription && egressPlaneGateOn()) body.store = true;
         delete body.instructions;
         // #286/#3813: prompt_cache_key policy is the responses wire's OWN (the
         // spine never names a protocol). Stateless codex clients: inject the
@@ -863,7 +890,7 @@ export function prepareResponsesCompact(
         }
         const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
         const processed = repairResponsesAssistantOrdering(viewed, stampedMsgs).messages;
-        let output = patchResponsesInput(projection, processed);
+        let output = patchResponsesInput(rebindResponsesProjection(projection, stampedMsgs), processed);
         if (typeof output === "string") {
             session.state = prevState;
             return base;

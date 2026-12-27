@@ -46,7 +46,7 @@ import { ABSORB_INSTRUCTION_MARKER, containsToolCallXmlFragment } from "../loop/
 import { dumpsDir } from "../paths.js";
 import { noteKnownAttachmentIds } from "../phantom-attachment.js";
 import { pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
-import { isContinuationRejection } from "./responses-delta-lane.js";
+import { isContinuationRejection, isSubscriptionResponses } from "./responses-delta-lane.js";
 import { extractWsOversizeError } from "../responses-ws.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
 import { reasoningGuardEngages, runReasoningGuard } from "../reasoning-guard.js";
@@ -1593,6 +1593,8 @@ async function forwardCapturedInner(
         req.method !== "GET" &&
         req.method !== "HEAD" &&
         typeof wireBody === "string" &&
+        // У подписки ключ штатный: ошибка другого параметра не повод повторять генерацию без ключа.
+        !(prepared.protocol === "responses" && isSubscriptionResponses(upstreamUrl, req.headers)) &&
         upstreamResult.response.status === 400 &&
         upstreamResult.response.body
     ) {

@@ -181,7 +181,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 contents = inboundConversation(parsed);
             } else {
                 inboundMessageCount = incrView.seedCount + incrView.tailCount;
-                parsed = { ...parsed, [convField]: incrView.tailArray } as Record<string, unknown>;
+                parsed = { ...parsed, [convField]: incrView.leadPreamble ? [...incrView.leadPreamble, ...incrView.tailArray] : incrView.tailArray } as Record<string, unknown>;
                 contents = inboundConversation(parsed);
             }
         }
@@ -193,7 +193,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         relayDecision = incrView !== undefined ? outA.relayOutbound?.({ session, parsed, view: incrView }) : undefined;
         // —— INPUT CONVERSION: wire -> core (inbound adapter) ——
         const coreOut = incrView !== undefined
-            ? { msgs: incrView.core, systemText: incrView.systemText }
+            ? (inA.incrToCore ? inA.incrToCore(incrView, parsed, { egressPlaneOn: egressPlaneGateOn() }) : { msgs: incrView.core, systemText: incrView.systemText })
             : inA.toCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = coreOut.msgs;
         clientSystem = coreOut.systemText;
@@ -247,6 +247,9 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // #3756 snapshot render + #7439 live rid stamp.
         let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
         renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { incrementalResend: incrView !== undefined });
+        if (laneState !== undefined && inA.rebindLaneState) {
+            laneState = inA.rebindLaneState(laneState, renderMsgs);
+        }
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
         const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, inA.imageReserveWire, parsed, opts, upstreamOrigin));

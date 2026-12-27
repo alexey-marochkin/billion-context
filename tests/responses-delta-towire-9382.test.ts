@@ -11,10 +11,158 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createEnvelopeAttach } from "../src/agent/envelope-attach.ts";
+import { assembleIncrementalView, IncrementalResendError, probeIncrResend } from "../src/server/egress-incremental.ts";
 import { CONVERTERS } from "../src/server/lane-converters.ts";
 import type { ToWireArgs } from "../src/server/lane-runtime.ts";
+import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
 
 const adapter = CONVERTERS.responses;
+
+test("Codex по подписке: инкрементальная обрезка и сборка сохраняют актуальный additional_tools и смену Persistent", () => {
+    const attach = createEnvelopeAttach();
+    const anchorText = "reply_0\n\x3cbili-anchor rid=\"2\"\x3e\x3c/bili-anchor\x3e";
+    const toolsV2 = { type: "additional_tools", tools: [{ type: "function", name: "probe_tool", description: "v2" }, { type: "function", name: "new_tool", description: "added" }] };
+    const persistentDev = { role: "developer", content: "## Persistent Mode\n\nThe task deadline is 2026-12-28 00:00:00 UTC." };
+    const fullTurn = {
+        model: "gpt-6.3-astra",
+        store: false,
+        prompt_cache_key: "sess-incr",
+        input: [
+            toolsV2,
+            { role: "developer", content: "system_sess" },
+            persistentDev,
+            { role: "user", content: "seed_0" },
+            { type: "message", role: "assistant", id: "msg_0", phase: "final_answer", content: [{ type: "output_text", text: anchorText }] },
+            { role: "developer", content: "mid_convo_reminder" },
+            { role: "user", content: "turn_1" },
+        ],
+    };
+    const truncated = attach.attach(fullTurn, "sess-incr", () => undefined);
+    assert.ok(truncated);
+    const truncInput = truncated.input as Array<Record<string, unknown>>;
+    assert.deepEqual(truncInput[0], toolsV2);
+    assert.equal(truncInput[1]?.content, "system_sess");
+    assert.deepEqual(truncInput[2], persistentDev);
+    assert.equal(truncInput.length, 6);
+
+    // Негативные проверки гейта ведущего префикса: после user-сообщения и на openai без role преамбула не поднимается.
+    const afterUser = attach.attach({
+        model: "gpt-6.3-astra",
+        input: [
+            { role: "user", content: "first" },
+            toolsV2,
+            { type: "message", role: "assistant", content: [{ type: "output_text", text: anchorText }] },
+            { role: "user", content: "next" },
+        ],
+    }, "sess-neg", () => undefined);
+    assert.equal((afterUser?.input as Array<Record<string, unknown>>)[0]?.type, "message");
+    const openaiCut = attach.attach({
+        model: "gpt-4o",
+        messages: [
+            { type: "additional_tools", tools: [] },
+            { role: "assistant", content: anchorText },
+            { role: "user", content: "next" },
+        ],
+    }, "sess-oa", () => undefined);
+    assert.equal((openaiCut?.messages as Array<Record<string, unknown>>)[0]?.role, "assistant");
+
+    // Серверный инкрементальный разбор и обратная сборка + снятие Persistent на следующем шаге.
+    const storeStub: EgressOpLogStore = {
+        egressAppendTurn: () => [],
+        egressStateMaxSeq: () => 2,
+        egressHasHostMsgid: () => false,
+        egressFlowMsgidByRid: () => null,
+        egressStateView: () => [
+            { rid: 0, msgid: "egress-system", type: "system", direction: "req", tokens: 4, bytes: "system_sess" },
+            { rid: 1, msgid: "", type: "text", direction: "req", tokens: 4, bytes: JSON.stringify({ id: "r1", role: "user", contentType: "text", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nseed_0", rawResponsesItem: { type: "message", role: "user", content: "seed_0" } }) },
+            { rid: 2, msgid: "", type: "text", direction: "res", tokens: 4, bytes: JSON.stringify({ id: "r2", role: "assistant", contentType: "text", text: "\x3cacp tokens=\"2\" type=\"text\" dir=\"res\"\x3em00002\x3c/acp\x3e\nreply_0", rawResponsesItem: { type: "message", role: "assistant", id: "msg_0", phase: "final_answer", content: [{ type: "output_text", text: "reply_0" }] } }) },
+        ],
+    };
+    const hitRes = probeIncrResend({
+        gate: { protocol: "responses", hasIdentity: true, pfOwned: false, responsesCompact: false },
+        bodyText: JSON.stringify(truncated),
+        gateOn: true,
+    });
+    assert.ok(hitRes);
+    assert.ok(hitRes.hit.bodySystemText.includes("## Persistent Mode"));
+    assert.equal(hitRes.hit.leadPreamble?.length, 1);
+    const view = assembleIncrementalView({ hit: hitRes.hit, st: storeStub, sessionId: "sess-incr", log: () => {}, lastAnchorRid: 2 });
+    const coreOut = adapter.incrToCore!(view, hitRes.synth, { egressPlaneOn: true });
+    const stamped = coreOut.msgs.map((m, idx) => (m.id ? m : { ...m, id: `r${idx + 1}`, ledgerSeq: idx + 1 }));
+    const reboundState = adapter.rebindLaneState!(coreOut.laneState, stamped);
+    const wirePersistent = adapter.toWire(baseArgs({
+        parsed: hitRes.synth,
+        core: stamped,
+        flowSystem: coreOut.systemText,
+        laneState: reboundState,
+        upstreamOrigin: "https://chatgpt.com",
+        billingUpstream: "https://chatgpt.com/backend-api/codex/responses",
+    }));
+    const itemsPersistent = inputOf(wirePersistent);
+    assert.deepEqual(itemsPersistent[0], toolsV2);
+    assert.ok(JSON.stringify(itemsPersistent[1]).includes("## Persistent Mode"));
+    assert.equal((itemsPersistent[3] as Record<string, unknown>).id, "msg_0");
+    assert.equal((itemsPersistent[4] as Record<string, unknown>).content, "mid_convo_reminder");
+
+    // Снятие Persistent: старая инструкция исчезает, обновлённая преамбула сохраняется.
+    const highTurn = { ...fullTurn, input: [toolsV2, { role: "developer", content: "system_sess" }, ...fullTurn.input.slice(3)] };
+    const highProbe = probeIncrResend({
+        gate: { protocol: "responses", hasIdentity: true, pfOwned: false, responsesCompact: false },
+        bodyText: JSON.stringify(attach.attach(highTurn, "sess-incr", () => undefined)),
+        gateOn: true,
+    });
+    assert.ok(highProbe);
+    assert.equal(highProbe.hit.bodySystemText, "system_sess");
+
+    // Негативная проверка: на anthropic элемент role:"system" в хвосте по-прежнему отклоняется как смещённый якорь.
+    const badAnthropic = probeIncrResend({
+        gate: { protocol: "anthropic", hasIdentity: true, pfOwned: false, responsesCompact: false },
+        bodyText: JSON.stringify({ model: "claude", messages: [{ role: "assistant", content: anchorText }, { role: "system", content: "misplaced" }] }),
+        gateOn: true,
+    });
+    assert.ok(badAnthropic);
+    assert.throws(
+        () => assembleIncrementalView({ hit: badAnthropic.hit, st: storeStub, sessionId: "sess-incr", log: () => {}, lastAnchorRid: 2 }),
+        IncrementalResendError,
+    );
+});
+
+test("Codex по подписке: полный запрос без удалённого хранения и чужого ID, включая первый ход", () => {
+    const url = "https://chatgpt.com/backend-api/codex/responses";
+    const definition = { type: "additional_tools", role: "developer", tools: [{ name: "example" }] };
+    const signed = { type: "reasoning", id: "rs_a", summary: [], encrypted_content: "opaque" };
+    const call = { type: "function_call", id: "fc_a", name: "example", call_id: "call_a", arguments: '{ "n": 2 }' };
+    const parsed = { input: [definition, { role: "developer", content: "NEW" }, { role: "user", content: "seed" }, signed, call,
+        { type: "function_call_output", call_id: "call_a", output: "answer" }], store: false, prompt_cache_key: "sess-towire", previous_response_id: "old" };
+    const { msgs, systemText, laneState } = adapter.toCore(parsed, { egressPlaneOn: true });
+    const core = msgs.map((m, i) => ({ ...m, id: `r${i + 1}`, ledgerSeq: i + 1 }));
+    const args = baseArgs({ parsed, core, flowSystem: systemText, laneState, upstreamOrigin: "https://chatgpt.com", billingUpstream: url,
+        identity: { value: "sess-towire", source: "header", clientProvided: true } });
+    for (const relay of [undefined, { tailDelta: { mode: "continue" as const, previousResponseId: "persisted", tailFrom: 3 } }]) {
+        const out = adapter.toWire({ ...args, relay });
+        assert.equal(out.store, false);
+        assert.equal(out.previous_response_id, undefined);
+        assert.equal(out.prompt_cache_key, parsed.prompt_cache_key);
+        const items = inputOf(out);
+        assert.deepEqual(items.map(item => item.role ?? item.type), ["developer", "developer", "user", "reasoning", "function_call", "function_call_output"]);
+        assert.deepEqual(items[0], definition);
+        assert.deepEqual(items[3], signed);
+        assert.deepEqual(items[4], call);
+    }
+    for (const store of [undefined, true]) assert.equal(adapter.toWire({ ...args, parsed: { ...parsed, store } }).store, false);
+    assert.equal(adapter.toWire({ ...args, upstreamOrigin: "https://chatgpt.com.example", billingUpstream: "https://chatgpt.com.example/v1/responses" }).store, true);
+});
+
+test("После выдачи rid исходная история не дублируется и не возвращает свёрнутые сообщения", () => {
+    const parsed = { input: [{ role: "user", content: "retired" }, { role: "assistant", content: "only-once", id: "msg_42", phase: "commentary" }] };
+    const { msgs, laneState } = adapter.toCore(parsed, { egressPlaneOn: true });
+    const out = adapter.toWire(baseArgs({ parsed, core: [{ ...msgs[1], id: "r2", ledgerSeq: 2 }], laneState, upstreamOrigin: "https://chatgpt.com" }));
+    assert.equal(inputOf(out).length, 1);
+    assert.equal(JSON.stringify(out.input).includes("retired"), false);
+    assert.equal((inputOf(out)[0] as Record<string, unknown>).id, "msg_42");
+    assert.equal((inputOf(out)[0] as Record<string, unknown>).phase, "commentary");
+});
 
 interface CoreStub { id: string; role: string; contentType: string; text: string }
 function coreMsg(id: string, role: string, text: string): CoreStub {
