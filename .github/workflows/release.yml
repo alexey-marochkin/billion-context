@@ -182,7 +182,7 @@ jobs:
         run: |
           node scripts/stage-devos.mjs
           cd tmp/devos-package
-          node -e "const p=require('./package.json'); if(p.name!=='@devos-dsh/billion-context'||p.version!==require('../../package.json').version||p.scripts||p.engines?.dsh!=='>=0.2.2-rc.5 <0.4.0-0') process.exit(1)"
+          node -e "const p=require('./package.json'); if(p.name!=='@devos-dsh/billion-context'||p.version!==require('../../package.json').version||p.scripts||p.engines?.dsh!=='>=0.2.2-rc.5') process.exit(1)"
           mkdir -p "$RUNNER_TEMP/dsh-verify"
           DSH_HOME="$RUNNER_TEMP/dsh-verify" node dist/index.js --version
           if DSH_HOME="$RUNNER_TEMP/dsh-verify" node dist/index.js update --help 2> "$RUNNER_TEMP/managed.log"; then exit 1; fi

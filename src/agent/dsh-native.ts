@@ -83,6 +83,7 @@ import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
 import { configureSessionGate, gateAllowsSession, readSessionGateRemote, writeSessionGate, _resetSessionGateForTest } from "./dsh-session-gate.js";
 import { checkpointKey, dropInheritedAnchors, hasFreshAnchor, registerHandoff, scopedHandoff, splitBytes } from "./dsh-handoff.js";
+import { probeDshHostHandles } from "./dsh-api-probe.js";
 export { sideShapedBody } from "./fork-adopt.js";
 export { mediaBytesOfWireBody } from "./media-bytes.js";
 
@@ -2494,6 +2495,10 @@ async function maybeRecallBeforeSend(ctx: PluginContext, url: string, init: Requ
 export async function apply(ctx: PluginContext): Promise<void> {
     const plan = planNativeDsh(process.env, loadConfigFile().dsh?.inline);
     if (plan.mode === "off") return;
+    const apiProbe = probeDshHostHandles(ctx, VERSION);
+    if (!apiProbe.ok) {
+        logHostEvent("warn", "[api-check]", `bili-native-dsh: недоступны части Host API-ручек DSH (${apiProbe.missing.join(", ")}) — включена мягкая деградация`);
+    }
     // A fresh activation decides the relay face from scratch (inline may have
     // been switched off by an env change between lifecycles).
     inlineModeActive = false;

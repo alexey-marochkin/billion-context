@@ -53,6 +53,7 @@
 // shows an honest hint instead of an empty frame.
 
 import { createElement, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { probeDshClientHandles } from "./dsh-api-probe.js";
 
 type Language = "zh" | "en" | "ru";
 type Dict = Record<string, string>;
@@ -1384,6 +1385,8 @@ function installBiliDisplayProjectionFilter(uiConversation: unknown): (() => voi
 }
 
 export function apply(ctx: ClientContext): void {
+    const clientProbe = probeDshClientHandles(ctx);
+    if (!clientProbe.ok) return;
     ctx.effect(
         () => ctx.locale.register(NS, { zh, en, ru }),
         "bili: dictionaries",
@@ -2078,6 +2081,7 @@ export function apply(ctx: ClientContext): void {
             ),
     );
     ctx.inject?.(["uiConversation"], (scope) => {
+        probeDshClientHandles(ctx, scope.uiConversation);
         scope.effect(
             () => installBiliDisplayProjectionFilter(scope.uiConversation),
             "bili: hide egress wire tags in conversation display projection",

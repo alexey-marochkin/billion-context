@@ -162,3 +162,30 @@ test("@devos-dsh/billion-context: checkForUpdate, forceInstallVersion и startAu
         rmSync(base, { recursive: true, force: true });
     }
 });
+
+test("dsh-api-probe: проверяет реальные Host и Client API-ручки DSH и публикует отчёт в __DEVOS_API_HEALTH__", async () => {
+    const { probeDshHostHandles, probeDshClientHandles } = await import("../src/agent/dsh-api-probe.js");
+    const hostOk = probeDshHostHandles({
+        tools: { register() {} },
+        commands: { register() {} },
+        agents: { currentInitiator() {} },
+        inject() {},
+        effect() {},
+    }, "0.1.221");
+    assert.equal(hostOk.ok, true);
+    assert.deepEqual(hostOk.missing, []);
+
+    const hostBroken = probeDshHostHandles({ tools: {}, commands: { register() {} } }, "0.1.221");
+    assert.equal(hostBroken.ok, false);
+    assert.deepEqual(hostBroken.missing, ["tools.register", "agents.currentInitiator"]);
+
+    const clientDegraded = probeDshClientHandles(
+        { slots: { inject() {}, register() {} }, locale: { register() {}, bind() {} } },
+        { events: {} },
+    );
+    assert.equal(clientDegraded.ok, true);
+    assert.ok(clientDegraded.degraded.includes("uiConversation.events.forEvent"));
+    const store = (globalThis as Record<string, unknown>).__DEVOS_API_HEALTH__ as Record<string, { host?: unknown; client?: unknown }>;
+    assert.ok(store?.["@devos-dsh/billion-context"]?.host);
+    assert.ok(store?.["@devos-dsh/billion-context"]?.client);
+});
