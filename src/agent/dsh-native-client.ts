@@ -65,6 +65,7 @@ type SlotOptions =
 
 type ClientContext = {
     effect: (fn: () => void | (() => void), label?: string) => void;
+    inject?: (deps: readonly string[], fn: (scope: ClientContext & { uiConversation?: unknown }) => void) => void;
     locale: {
         register: (ns: string, dict: Record<Language, Dict>) => void | (() => void);
         bind: (ns: string) => (key: string) => string;
@@ -1106,6 +1107,282 @@ function probeOrigin(onOrigin: (origin: string, key?: string) => void, onTheme?:
     };
 }
 
+// Визуальная очистка проекции чата DSH от служебных меток egressPlane (#8920 / #9036).
+// В сохранённой истории на стороне Host и в SessionEventSource метки остаются нетронутыми,
+// а UI чата (стриминг, готовые ответы, группировка промежуточных шагов turn-process,
+// копирование ответа и квитанции compress) получает очищенную экранную проекцию.
+const BILI_RES_ACP_PREFIX_RE = /^\x3cacp (?:dir="res" )?tokens="[0-9]+(?:\.[0-9]+)?K?" type="[^"<>\r\n]{1,64}"(?: time="\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")?\x3em\d{5,7}\x3c\/acp\x3e/;
+const BILI_ANCHOR_SUFFIX_RE = /(?:\x3cbili-anchor rid="[1-9]\d{0,14}"\x3e\x3c\/bili-anchor\x3e)+$/;
+const BILI_TOOL_ANCHOR_SUFFIX_RE = /(?:\r?\n)?(?:\x3cbili-anchor rid="[1-9]\d{0,14}"\x3e\x3c\/bili-anchor\x3e)+(?=\s*$)/;
+const BILI_COMPRESS_RECEIPT_RE = /^\[Compress(?:ed|ion)\b/;
+
+function stripBiliAssistantDisplayText(text: string): string {
+    let next = text;
+    if (next.startsWith("\x3cacp ")) next = next.replace(BILI_RES_ACP_PREFIX_RE, "");
+    if (next.endsWith("\x3c/bili-anchor\x3e")) next = next.replace(BILI_ANCHOR_SUFFIX_RE, "");
+    return next;
+}
+
+function stripBiliDisplayContentBlocks(content: readonly unknown[], mode: "assistant" | "compress-tool"): readonly unknown[] {
+    let changed = false;
+    const out: unknown[] = [];
+    for (let i = 0; i < content.length; i++) {
+        const item = content[i];
+        if (item === null || typeof item !== "object") {
+            out.push(item);
+            continue;
+        }
+        const block = item as Record<string, unknown>;
+        if (block.type !== "text" || typeof block.text !== "string" || block.text.length === 0) {
+            out.push(item);
+            continue;
+        }
+        const cleaned = mode === "assistant"
+            ? stripBiliAssistantDisplayText(block.text)
+            : block.text.includes("\x3cbili-anchor ")
+                ? block.text.replace(BILI_TOOL_ANCHOR_SUFFIX_RE, "")
+                : block.text;
+        if (cleaned === block.text) {
+            out.push(item);
+            continue;
+        }
+        changed = true;
+        // Синтетический текстовый блок, состоявший только из <bili-anchor>/<acp>,
+        // удаляем из экранной копии, чтобы промежуточные шаги с вызовами инструментов
+        // штатно сворачивались внутрь блока хода turn-process и не оставляли пустых строк.
+        if (mode === "assistant" && cleaned.length === 0) continue;
+        out.push({ ...block, text: cleaned });
+    }
+    return changed ? out : content;
+}
+
+type DisplayEventRegistry = {
+    entries?: () => readonly unknown[];
+    forEvent?: (type: string) => unknown;
+    fallbackEntry?: () => unknown;
+    refresh?: () => void;
+};
+
+function installBiliDisplayProjectionFilter(uiConversation: unknown): (() => void) | undefined {
+    if (uiConversation === null || typeof uiConversation !== "object") return undefined;
+    const events = (uiConversation as { events?: unknown }).events as DisplayEventRegistry | undefined;
+    if (!events || typeof events !== "object" || typeof events.forEvent !== "function") return undefined;
+
+    const eventCache = new WeakMap<object, object>();
+    const matchCache = new WeakMap<object, object>();
+    const routeCache = new WeakMap<object, Set<{ definition: unknown; match: (ev: unknown) => unknown }>>();
+    const wrappedDefs = new WeakSet<object>();
+    const compressCallIds = new Set<string>();
+    const restorers: Array<() => void> = [];
+
+    const observeEvent = (raw: unknown): void => {
+        if (raw === null || typeof raw !== "object") return;
+        const ev = raw as { type?: unknown; data?: Record<string, unknown> };
+        if (ev.type === "tool/call" && ev.data?.name === "compress" && ev.data.callId != null) {
+            if (compressCallIds.size >= 4096) {
+                const oldest = compressCallIds.values().next().value;
+                if (oldest !== undefined) compressCallIds.delete(oldest);
+            }
+            compressCallIds.add(String(ev.data.callId));
+        }
+    };
+
+    const cleanEvent = (raw: unknown): unknown => {
+        if (raw === null || typeof raw !== "object") return raw;
+        observeEvent(raw);
+        const cached = eventCache.get(raw);
+        if (cached !== undefined) return cached;
+
+        const ev = raw as { type?: unknown; data?: Record<string, unknown> };
+        let result: object = raw;
+        const data = ev.data;
+        if (data && typeof data === "object") {
+            if (ev.type === "assistant/live-chunk") {
+                const chunk = data.chunk as Record<string, unknown> | undefined;
+                if (chunk && typeof chunk === "object") {
+                    if (chunk.type === "text-delta" && typeof chunk.text === "string" && chunk.text.length > 0) {
+                        const cleaned = stripBiliAssistantDisplayText(chunk.text);
+                        if (cleaned !== chunk.text) {
+                            result = { ...ev, data: { ...data, chunk: { ...chunk, text: cleaned } } };
+                        }
+                    } else if (chunk.type === "block-end") {
+                        const block = chunk.block as Record<string, unknown> | undefined;
+                        if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string" && block.text.length > 0) {
+                            const cleaned = stripBiliAssistantDisplayText(block.text);
+                            if (cleaned !== block.text) {
+                                result = { ...ev, data: { ...data, chunk: { ...chunk, block: { ...block, text: cleaned } } } };
+                            }
+                        }
+                    }
+                }
+            } else if (ev.type === "assistant/message" || ev.type === "assistant/attempt") {
+                const message = data.message as Record<string, unknown> | undefined;
+                const content = message?.content;
+                if (message && Array.isArray(content)) {
+                    const cleaned = stripBiliDisplayContentBlocks(content, "assistant");
+                    if (cleaned !== content) {
+                        result = { ...ev, data: { ...data, message: { ...message, content: cleaned } } };
+                    }
+                }
+            } else if (ev.type === "tool/result") {
+                const message = data.message as Record<string, unknown> | undefined;
+                const content = message?.content;
+                if (message && Array.isArray(content)) {
+                    const source = message.source as Record<string, unknown> | undefined;
+                    const callId = source?.callId != null ? String(source.callId) : "";
+                    const isCompress = (callId !== "" && compressCallIds.has(callId))
+                        || content.some((b) => b !== null && typeof b === "object" && (b as { type?: unknown }).type === "text"
+                            && typeof (b as { text?: unknown }).text === "string"
+                            && BILI_COMPRESS_RECEIPT_RE.test((b as { text: string }).text));
+                    if (isCompress) {
+                        const cleaned = stripBiliDisplayContentBlocks(content, "compress-tool");
+                        if (cleaned !== content) {
+                            result = { ...ev, data: { ...data, message: { ...message, content: cleaned } } };
+                        }
+                    }
+                }
+            } else if (ev.type === "tool/ptc-dispatch" && data.name === "compress" && Array.isArray(data.content)) {
+                const cleaned = stripBiliDisplayContentBlocks(data.content, "compress-tool");
+                if (cleaned !== data.content) {
+                    result = { ...ev, data: { ...data, content: cleaned } };
+                }
+            }
+        }
+
+        eventCache.set(raw, result);
+        return result;
+    };
+
+    const cleanMatch = (raw: unknown): unknown => {
+        if (raw === null || typeof raw !== "object") return raw;
+        const cached = matchCache.get(raw);
+        if (cached !== undefined) return cached;
+        const match = raw as { event?: unknown };
+        const cleanedEvent = cleanEvent(match.event);
+        const result = cleanedEvent === match.event ? raw : { ...match, event: cleanedEvent };
+        matchCache.set(raw, result);
+        return result;
+    };
+
+    const cleanContext = (raw: unknown): unknown => {
+        if (raw === null || typeof raw !== "object") return raw;
+        const ctxObj = raw as { start?: unknown; matches?: readonly unknown[] };
+        const cleanedStart = ctxObj.start === undefined ? undefined : cleanMatch(ctxObj.start);
+        let matchesChanged = false;
+        let cleanedMatches = ctxObj.matches;
+        if (Array.isArray(ctxObj.matches)) {
+            const nextMatches: unknown[] = new Array(ctxObj.matches.length);
+            for (let i = 0; i < ctxObj.matches.length; i++) {
+                const orig = ctxObj.matches[i];
+                const next = cleanMatch(orig);
+                if (next !== orig) matchesChanged = true;
+                nextMatches[i] = next;
+            }
+            if (matchesChanged) cleanedMatches = nextMatches;
+        }
+        if (cleanedStart === ctxObj.start && !matchesChanged) return raw;
+        return { ...ctxObj, start: cleanedStart, matches: cleanedMatches };
+    };
+
+    const wrapDef = (candidate: unknown): void => {
+        if (candidate === null || typeof candidate !== "object") return;
+        if (wrappedDefs.has(candidate)) return;
+        wrappedDefs.add(candidate);
+        const def = candidate as Record<string, unknown>;
+        const origMatch = def.match;
+        const origStart = def.start;
+        const origUpdate = def.update;
+        const origPublication = def.publication;
+        const origBuildLocationData = def.buildLocationData;
+        const origBuildViewNode = def.buildViewNode;
+
+        if (typeof origMatch === "function") {
+            def.match = function (this: unknown, ev: unknown) {
+                return (origMatch as (e: unknown) => unknown).call(this, cleanEvent(ev));
+            };
+        }
+        if (typeof origStart === "function") {
+            def.start = function (this: unknown, c: unknown, m: unknown, reader: unknown) {
+                return (origStart as (c1: unknown, m1: unknown, r1: unknown) => unknown).call(this, cleanContext(c), cleanMatch(m), reader);
+            };
+        }
+        if (typeof origUpdate === "function") {
+            def.update = function (this: unknown, c: unknown, m: unknown) {
+                return (origUpdate as (c1: unknown, m1: unknown) => unknown).call(this, cleanContext(c), cleanMatch(m));
+            };
+        }
+        if (typeof origPublication === "function") {
+            def.publication = function (this: unknown, m: unknown) {
+                return (origPublication as (m1: unknown) => unknown).call(this, cleanMatch(m));
+            };
+        }
+        if (typeof origBuildLocationData === "function") {
+            def.buildLocationData = function (this: unknown, c: unknown, scope: unknown, prev: unknown) {
+                return (origBuildLocationData as (c1: unknown, s1: unknown, p1: unknown) => unknown).call(this, cleanContext(c), scope, prev);
+            };
+        }
+        if (typeof origBuildViewNode === "function") {
+            def.buildViewNode = function (this: unknown, c: unknown, target: unknown) {
+                return (origBuildViewNode as (c1: unknown, t1: unknown) => unknown).call(this, cleanContext(c), target);
+            };
+        }
+
+        restorers.push(() => {
+            def.match = origMatch;
+            def.start = origStart;
+            def.update = origUpdate;
+            def.publication = origPublication;
+            def.buildLocationData = origBuildLocationData;
+            def.buildViewNode = origBuildViewNode;
+            wrappedDefs.delete(candidate);
+        });
+    };
+
+    if (typeof events.entries === "function") {
+        for (const def of events.entries()) wrapDef(def);
+    }
+    const origFallbackEntry = events.fallbackEntry;
+    if (typeof origFallbackEntry === "function") {
+        const fb = origFallbackEntry.call(events);
+        if (fb !== undefined) wrapDef(fb);
+        events.fallbackEntry = function (this: unknown) {
+            const current = origFallbackEntry.call(this);
+            if (current !== undefined) wrapDef(current);
+            return current;
+        };
+    }
+
+    const origForEvent = events.forEvent;
+    events.forEvent = function (this: unknown, type: string) {
+        const rawRoutes = origForEvent.call(this, type);
+        if (rawRoutes === null || typeof rawRoutes !== "object" || !(Symbol.iterator in rawRoutes)) return rawRoutes;
+        let mapped = routeCache.get(rawRoutes);
+        if (mapped === undefined) {
+            mapped = new Set();
+            for (const entry of rawRoutes as Iterable<{ definition: unknown; match: (ev: unknown) => unknown }>) {
+                wrapDef(entry.definition);
+                mapped.add({
+                    definition: entry.definition,
+                    match: (ev: unknown) => entry.match(cleanEvent(ev)),
+                });
+            }
+            routeCache.set(rawRoutes, mapped);
+        }
+        return mapped;
+    };
+
+    if (typeof events.refresh === "function") events.refresh();
+
+    return () => {
+        events.forEvent = origForEvent;
+        if (typeof origFallbackEntry === "function") events.fallbackEntry = origFallbackEntry;
+        for (let i = restorers.length - 1; i >= 0; i--) restorers[i]!();
+        restorers.length = 0;
+        compressCallIds.clear();
+        if (typeof events.refresh === "function") events.refresh();
+    };
+}
+
 export function apply(ctx: ClientContext): void {
     ctx.effect(
         () => ctx.locale.register(NS, { zh, en, ru }),
@@ -1800,4 +2077,10 @@ export function apply(ctx: ClientContext): void {
                 usageSeat(),
             ),
     );
+    ctx.inject?.(["uiConversation"], (scope) => {
+        scope.effect(
+            () => installBiliDisplayProjectionFilter(scope.uiConversation),
+            "bili: hide egress wire tags in conversation display projection",
+        );
+    });
 }

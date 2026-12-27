@@ -2559,3 +2559,203 @@ test("#6587: both dark palettes bind color-scheme so native controls follow the 
         "the OS-driven dark palette binds color-scheme: dark for native controls",
     );
 });
+
+test("Проекция чата DSH: скрывает служебные метки egressPlane (<acp dir=\"res\"> и <bili-anchor>), не затрагивая примеры кода и исходные события", async () => {
+    const code = await clientCode();
+    const registrations: Array<{ id: string; factory: (require: (spec: string) => unknown) => Face }> = [];
+    const sandbox: Record<string, unknown> = {
+        window: { __ModuleLoader__: { load: (reg: (typeof registrations)[number]) => registrations.push(reg) } },
+        AbortController,
+        setTimeout,
+        clearTimeout,
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(code, sandbox, { filename: "dsh-native-client.bundle.js" });
+    const face = registrations[0]!.factory((spec) => {
+        if (spec === "react") {
+            return {
+                createElement: () => null,
+                useEffect: () => {},
+                useLayoutEffect: () => {},
+                useRef: () => ({ current: null }),
+                useState: (v: unknown) => [v, () => {}],
+            };
+        }
+        throw new Error(`unexpected require: ${spec}`);
+    });
+
+    type FakeDef = {
+        kind: string;
+        match: (ev: Record<string, unknown>) => { id: string; role: "start" | "update" } | null;
+        start: (ctx: Record<string, unknown>, match: Record<string, unknown>) => unknown;
+        update: (ctx: Record<string, unknown>, match: Record<string, unknown>) => unknown;
+        buildLocationData?: (ctx: Record<string, unknown>, scope: string, prev: unknown) => unknown;
+        buildViewNode?: (ctx: Record<string, unknown>, target: string) => unknown;
+    };
+
+    const seenEvents: Array<Record<string, unknown>> = [];
+    const assistantDef: FakeDef = {
+        kind: "assistant-step",
+        match(ev) {
+            if (ev.type === "assistant/live-chunk" || ev.type === "assistant/message" || ev.type === "tool/call" || ev.type === "tool/result") {
+                return { id: "1:1", role: "update" };
+            }
+            return null;
+        },
+        start(_ctx, match) {
+            seenEvents.push(match.event as Record<string, unknown>);
+            return { ok: true };
+        },
+        update(ctx, match) {
+            seenEvents.push(match.event as Record<string, unknown>);
+            return { matchesLen: (ctx.matches as unknown[]).length };
+        },
+        buildViewNode(ctx) {
+            return (ctx.matches as Array<{ event: Record<string, unknown> }>).map((m) => m.event);
+        },
+    };
+
+    let refreshCount = 0;
+    let routeSet = new Set([{ definition: assistantDef, match: (ev: Record<string, unknown>) => assistantDef.match(ev) }]);
+    const uiConversation = {
+        events: {
+            entries: () => [assistantDef],
+            forEvent: (_type: string) => routeSet,
+            refresh: () => {
+                refreshCount += 1;
+                routeSet = new Set([{ definition: assistantDef, match: (ev: Record<string, unknown>) => assistantDef.match(ev) }]);
+            },
+        },
+    };
+
+    const cleanups: Array<() => void> = [];
+    face.apply({
+        effect: (fn: () => unknown) => {
+            const cleanup = fn();
+            if (typeof cleanup === "function") cleanups.push(cleanup as () => void);
+        },
+        inject: (deps: readonly string[], cb: (scope: unknown) => void) => {
+            if (deps.length === 1 && deps[0] === "uiConversation") {
+                cb({
+                    uiConversation,
+                    effect: (fn: () => unknown) => {
+                        const cleanup = fn();
+                        if (typeof cleanup === "function") cleanups.push(cleanup as () => void);
+                    },
+                });
+            }
+        },
+        locale: { register: () => {}, bind: () => (k: string) => k },
+        slots: { inject: () => {}, register: () => {} },
+    });
+
+    assert.equal(refreshCount, 1, "установка фильтра пересобирает живые проекции uiConversation");
+
+    const dispatch = (ev: Record<string, unknown>) => {
+        const routes = uiConversation.events.forEvent(String(ev.type)) as Set<{ definition: FakeDef; match: (e: unknown) => unknown }>;
+        for (const r of routes) {
+            const res = r.match(ev);
+            assert.ok(res !== null);
+            const matchObj = { event: ev, role: "update", location: { kind: "step" } };
+            r.definition.update({ start: matchObj, matches: [matchObj] }, matchObj);
+        }
+    };
+
+    // 1. Живой стриминг: ведущий <acp dir="res"> срезается, чанк с одним <bili-anchor> становится пустым.
+    const rawLiveText = {
+        seq: 1,
+        type: "assistant/live-chunk",
+        data: { chunk: { type: "text-delta", index: 0, text: '\x3cacp dir="res" tokens="2" type="text"\x3em00456\x3c/acp\x3eСейчас включу режим.' } },
+    };
+    const rawLiveAnchor = {
+        seq: 2,
+        type: "assistant/live-chunk",
+        data: { chunk: { type: "text-delta", index: 1, text: '\x3cbili-anchor rid="458"\x3e\x3c/bili-anchor\x3e' } },
+    };
+    dispatch(rawLiveText);
+    dispatch(rawLiveAnchor);
+    assert.equal(((seenEvents[0]!.data as { chunk: { text: string } }).chunk).text, "Сейчас включу режим.");
+    assert.equal(((seenEvents[1]!.data as { chunk: { text: string } }).chunk).text, "");
+    // Исходный объект события для Host/EventSource не мутирован.
+    assert.ok(((rawLiveText.data.chunk.text)).startsWith("\x3cacp "));
+    assert.ok(((rawLiveAnchor.data.chunk.text)).startsWith("\x3cbili-anchor "));
+
+    // 2. Промежуточный шаг с tool-call + синтетический <bili-anchor>: пустой текстовый блок удаляется полностью.
+    const intermediateStep = {
+        seq: 3,
+        type: "assistant/message",
+        data: {
+            message: {
+                role: "assistant",
+                content: [
+                    { type: "reasoning", text: "Проверяю настройки" },
+                    { type: "tool-call", id: "c1", name: "compress", arguments: "{}" },
+                    { type: "text", text: '\x3cbili-anchor rid="452"\x3e\x3c/bili-anchor\x3e' },
+                ],
+            },
+        },
+    };
+    dispatch({ seq: 30, type: "tool/call", data: { callId: "c1", name: "compress", arguments: "{}" } });
+    dispatch(intermediateStep);
+    const cleanedIntermediate = ((seenEvents[3]!.data as { message: { content: Array<Record<string, unknown>> } }).message).content;
+    assert.equal(cleanedIntermediate.length, 2, "синтетический блок якоря удалён из экранных блоков промежуточного шага");
+    assert.equal(cleanedIntermediate[0]!.type, "reasoning");
+    assert.equal(cleanedIntermediate[1]!.type, "tool-call");
+    assert.equal(intermediateStep.data.message.content.length, 3, "исходный массив блоков сообщения не мутирован");
+
+    // 3. Финальный ответ + инлайн-пример кода с тегом посередине текста: служебные теги скрыты, пример кода сохранён.
+    const codeMention = 'Тег `\x3cbili-anchor rid="452"\x3e\x3c/bili-anchor\x3e` в документации.';
+    const finalStep = {
+        seq: 4,
+        type: "assistant/message",
+        data: {
+            message: {
+                role: "assistant",
+                content: [
+                    { type: "text", text: `\x3cacp dir="res" tokens="1.2K" type="text"\x3em00460\x3c/acp\x3eДа, включил. ${codeMention}` },
+                    { type: "text", text: '\x3cbili-anchor rid="460"\x3e\x3c/bili-anchor\x3e' },
+                ],
+            },
+        },
+    };
+    dispatch(finalStep);
+    const cleanedFinal = ((seenEvents[4]!.data as { message: { content: Array<{ type: string; text: string }> } }).message).content;
+    assert.equal(cleanedFinal.length, 1);
+    assert.equal(cleanedFinal[0]!.text, `Да, включил. ${codeMention}`);
+
+    // 4. Квитанция инструмента compress очищается от хвостового якоря, а вывод обычного инструмента не трогается.
+    dispatch({
+        seq: 5,
+        type: "tool/result",
+        data: {
+            message: {
+                source: { callId: "c1" },
+                content: [{ type: "text", text: '[Compressed m00010–m00020 → b1]\n\x3cbili-anchor rid="461"\x3e\x3c/bili-anchor\x3e' }],
+            },
+        },
+    });
+    dispatch({
+        seq: 6,
+        type: "tool/result",
+        data: {
+            message: {
+                source: { callId: "grep-1" },
+                content: [{ type: "text", text: 'Found: \x3cbili-anchor rid="7"\x3e\x3c/bili-anchor\x3e' }],
+            },
+        },
+    });
+    assert.equal(
+        ((seenEvents[5]!.data as { message: { content: Array<{ text: string }> } }).message).content[0]!.text,
+        "[Compressed m00010–m00020 → b1]",
+    );
+    assert.equal(
+        ((seenEvents[6]!.data as { message: { content: Array<{ text: string }> } }).message).content[0]!.text,
+        'Found: \x3cbili-anchor rid="7"\x3e\x3c/bili-anchor\x3e',
+    );
+
+    // 5. Выгрузка плагина восстанавливает оригинальные методы и пересобирает реестр.
+    for (const fn of cleanups.splice(0).reverse()) fn();
+    assert.equal(refreshCount, 2);
+    dispatch(rawLiveAnchor);
+    assert.equal(((seenEvents[seenEvents.length - 1]!.data as { chunk: { text: string } }).chunk).text, '\x3cbili-anchor rid="458"\x3e\x3c/bili-anchor\x3e');
+});
