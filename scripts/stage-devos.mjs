@@ -24,7 +24,7 @@ const manifest = {
         './dsh-compaction-gate/locale/*.json': './gate/*.json', './dsh-compaction-gate/icon': './icon.svg',
         './dsh.bundle.patch.yml': './dsh.bundle.patch.yml',
     },
-    dsh: source.dsh, engines: { ...source.engines, dsh: '>=0.2.2-rc.5 <0.4.0-0' },
+    dsh: source.dsh, engines: { ...source.engines, dsh: '>=0.2.2-rc.5' },
     dependencies: source.dependencies, optionalDependencies: source.optionalDependencies,
     files: ['dist', 'dsh.bundle.patch.yml', 'locale', 'gate', 'icon.svg', 'LICENSE', 'README.md'],
     publishConfig: source.publishConfig,
