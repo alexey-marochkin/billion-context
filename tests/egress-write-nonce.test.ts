@@ -25,7 +25,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
+import { isTagOnlyU, egressEchoContentEq } from "../src/storage/egress-view.ts";
 import {
+    buildFoldOps,
+    upsertEgressRows,
     egressAppendTurn,
     egressStateView,
     egressConversationAtOpSeq,
@@ -99,6 +102,33 @@ test("booked rows carry the write nonce in BOTH tables, byte-identical per op", 
             assert.equal((JSON.parse(state[i].bytes) as Record<string, unknown>)._wn, fo._wn);
         });
     } finally { close(H); }
+});
+
+test("#9666: повторное отображение не обновляет запись из-за _wn, но сохраняет реальные изменения", () => {
+    const h = open();
+    try {
+        const content = { text: "original", nested: { _wn: 5 } };
+        const clean = JSON.stringify(content);
+        const prev = egressAppendTurn(h.db, "nonce-diff", [I(1, "m", null, clean)], 1000, { baseSeq: 0 });
+        const booked = prev[0]!.bytes;
+        assert.notEqual(booked, clean);
+        for (const diff of [buildFoldOps, upsertEgressRows]) {
+            const compare = (bytes: string) => diff(prev, [{ ...prev[0]!, bytes }]);
+            assert.deepEqual(compare(clean), []);
+            assert.deepEqual(compare(JSON.stringify({ ...content, _wn: 17 })), []);
+            for (const changed of [{ ...content, text: "edited" }, { ...content, nested: { _wn: 6 } }]) {
+                const bytes = JSON.stringify(changed);
+                assert.deepEqual(compare(bytes).map(op => [op.type, op.type === "U" && op.bytes]), [["U", bytes]]);
+            }
+        }
+        const echo = (text: string) => JSON.stringify({ ...content, text: `\x3cacp dir="req"\x3em00001\x3c/acp\x3e\n${text}` });
+        for (const text of ["original", "changed"]) {
+            assert.equal(isTagOnlyU({ type: "U", rid: 1, bytes: echo(text) }, prev), text === "original");
+            assert.equal(egressEchoContentEq(booked, echo(text)), text === "original");
+        }
+        assert.equal(prev[0]!.bytes, booked);
+        assert.equal(maxSeq(h.db, "nonce-diff"), 1);
+    } finally { close(h); }
 });
 
 test("same-content rows get DISTINCT nonces — identical rows cannot pass for incremental", () => {

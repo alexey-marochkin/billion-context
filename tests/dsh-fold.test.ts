@@ -78,7 +78,7 @@ async function fixture(egress: boolean, incremental = false) {
             body: JSON.stringify(wire) });
         const response = await res.text();
         assert.equal(res.status, 200, response.slice(0, 400));
-        if (incremental) {
+        if (egress) {
             const reply = JSON.parse(response).choices[0].message;
             assert.equal(scanAnchorTags(reply.reasoning_content).length, 1);
             assert.equal(scanAnchorTags(reply.content).length, 0);
@@ -257,7 +257,16 @@ test("DSH: переключение до смены заголовка, сбро
         const before = calls.length;
         assert.deepEqual(await change("wide"), { provider: "codex", model: "wide" });
         assert.ok(calls.length > before && calls.slice(before).every(r => r === "codex/wide"));
-        assert.ok(getSession(f.sid).state.blocks.some(b => b.active));
+        const active = getSession(f.sid).state.blocks.filter(b => b.active);
+        assert.ok(active.length > 1, "переход на меньшее окно требует нескольких последовательных сжатий");
+        const carriers = f.store.egressOpLogStore()!.egressStateView(f.sid).filter(r => r.type === "acp_summary");
+        assert.equal(carriers.length, active.length);
+        for (const block of active) {
+            const carrier = carriers.find(r => r.rid === block.carrierRid);
+            assert.ok(carrier, `в журнале отсутствует резюме блока ${block.blockId}`);
+            assert.equal(carrier.msgid, `acp_summary_${block.blockId}`);
+            assert.ok(JSON.parse(carrier.bytes).text.includes(block.summary));
+        }
         assert.equal((await command("200k")).kind, "success");
     } finally { await f.close(); }
 });

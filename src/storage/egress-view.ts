@@ -8,7 +8,7 @@
  * nothing here decides I/U/D; that is the planner's job.
  */
 
-import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, omitWriteNonce, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import { elementOfCore } from "../msgid-pin.js";
 import { refToIndex } from "../../kernel/src/refs.js";
@@ -250,7 +250,7 @@ export function buildEgressViewRows(
 // Unparseable bytes are NOT exempt (egressRecordBytesContentEq returns
 // false) — a corrupt resend still faults loudly.
 export function isTagOnlyU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
-    if (op.type !== "U") return false;
+    if (op.type !== "U" || op.rid === 0) return false;
     const prevRow = prev.find((r) => r.rid === op.rid);
     if (prevRow === undefined) return false;
     return egressRecordBytesContentEq(prevRow.bytes, op.bytes);
@@ -298,6 +298,7 @@ export function egressEchoContentEq(a: string, b: string): boolean {
         delete rec.wireIndex;
         delete rec.ts;
         delete rec.ledgerSeq;
+        omitWriteNonce(rec);
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
         return JSON.stringify(rec);
@@ -326,6 +327,7 @@ function egressRecordBytesContentEq(a: string, b: string): boolean {
     if (typeof pb !== "object" || pb === null || Array.isArray(pb)) return false;
     const normalize = (rec: Record<string, unknown>): Record<string, unknown> => {
         const out = { ...rec };
+        omitWriteNonce(out);
         const t = out.text;
         if (typeof t === "string") out.text = egressStripLeadingTagText(t);
         return out;

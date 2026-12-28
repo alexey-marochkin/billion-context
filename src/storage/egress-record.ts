@@ -49,7 +49,7 @@
  * corrupted/truncated log).
  */
 
-import { upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
+import { upsertEgressRows, egressContentEq, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
@@ -1050,7 +1050,7 @@ export function buildFoldDeltaOps(args: {
     for (const upd of args.updated) {
         const prevRow = resolvePrevRow(upd.id);
         const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
-        if (prevRow.bytes !== row.bytes) {
+        if (!egressContentEq(prevRow, row.bytes)) {
             const u: UpdateOp = { type: "U", rid: prevRow.rid as number, bytes: row.bytes };
             if (row.role !== undefined) u.role = row.role;
             ops.push(u);

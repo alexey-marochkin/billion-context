@@ -687,7 +687,7 @@ export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHi
             // loop below.
             r.rid = prev[pi].rid;
             const old = prev[pi];
-            if (old.bytes !== r.bytes) {
+            if (!egressContentEq(old, r.bytes)) {
                 const u: UpdateOp = { type: "U", rid: old.rid!, bytes: r.bytes };
                 if (r.role !== undefined) u.role = r.role;
                 ops.push(u);
@@ -990,7 +990,7 @@ export function upsertEgressRows(
                 r.rid = boundRid;
                 consumed.add(boundRid);
                 last = boundRid;
-                if (existing.bytes !== r.bytes) {
+                if (!egressContentEq(existing, r.bytes)) {
                     const u: UpdateOp = { type: "U", rid: boundRid, bytes: r.bytes };
                     if (r.role !== undefined) u.role = r.role;
                     ops.push(u);
@@ -1598,6 +1598,31 @@ export function egressConversationAtOpSeq(
  *  bytes are not a JSON object is left as-is (the nonce is a key INSIDE the
  *  JSON, and production message rows always are one). */
 const EGRESS_WRITE_NONCE_KEY = "_wn";
+
+// Для сравнения повторного рендера убираем только метку записи верхнего уровня (#9666).
+// Не изменяем сам журнал, вложенные поля, аргументы инструментов и байты без метки.
+export function omitWriteNonce(record: Record<string, unknown>): boolean {
+    const nonce = record[EGRESS_WRITE_NONCE_KEY];
+    if (typeof nonce !== "number" || !Number.isInteger(nonce) || nonce < 1 || nonce >= 2 ** 31) return false;
+    return delete record[EGRESS_WRITE_NONCE_KEY];
+}
+
+function egressContentBytes(bytes: string): string {
+    if (!bytes.includes('"_wn"')) return bytes;
+    let value: unknown;
+    try { value = JSON.parse(bytes); } catch { return bytes; }
+    if (!value || typeof value !== "object" || Array.isArray(value)) return bytes;
+    const record = value as Record<string, unknown>;
+    return omitWriteNonce(record) ? JSON.stringify(record) : bytes;
+}
+
+// #9672: общая проверка для обычного хода, полной и инкрементальной свёртки.
+// Системная строка хранит произвольный текст, а не JSON записи сообщения.
+export function egressContentEq(prev: EgressViewRow, nextBytes: string): boolean {
+    if (prev.bytes === nextBytes) return true;
+    return prev.rid !== 0 && prev.msgid !== EGRESS_SYSTEM_MSGID
+        && egressContentBytes(prev.bytes) === egressContentBytes(nextBytes);
+}
 
 function stampEgressWriteNonce(ops: EgressOp[]): void {
     for (const op of ops) {
