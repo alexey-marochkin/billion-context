@@ -126,6 +126,7 @@
  * other lane's "any doubt, fall back whole-turn" rule.
  */
 
+import { randomInt } from "node:crypto";
 import type { SqliteDatabase } from "./driver.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
 
@@ -686,7 +687,7 @@ export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHi
             // loop below.
             r.rid = prev[pi].rid;
             const old = prev[pi];
-            if (old.bytes !== r.bytes) {
+            if (!egressContentEq(old, r.bytes)) {
                 const u: UpdateOp = { type: "U", rid: old.rid!, bytes: r.bytes };
                 if (r.role !== undefined) u.role = r.role;
                 ops.push(u);
@@ -989,7 +990,7 @@ export function upsertEgressRows(
                 r.rid = boundRid;
                 consumed.add(boundRid);
                 last = boundRid;
-                if (existing.bytes !== r.bytes) {
+                if (!egressContentEq(existing, r.bytes)) {
                     const u: UpdateOp = { type: "U", rid: boundRid, bytes: r.bytes };
                     if (r.role !== undefined) u.role = r.role;
                     ops.push(u);
@@ -1321,7 +1322,6 @@ export function egressStateRead(db: SqliteDatabase, sessionId: string): EgressVi
     });
 }
 
-
 /** Apply a VALIDATED op batch to the materialized state (7773: the state
  * takes the same ops the flow just took, in place — I inserts at the
  * anchor's pos with a suffix shift, U edits the row in place, D physically
@@ -1402,7 +1402,6 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
         }
     }
 }
-
 
 /** #9302 fork standardization: convert a stored egress_flow row back into the
  *  op that produced it (the inverse of writeFlowOps). I: the payload carries
@@ -1574,18 +1573,101 @@ export function egressConversationAtOpSeq(
     return egressReplay([], ops, sessionId);
 }
 
+/** Write nonce (owner request 2026-12-28, #9612 — the duplicate-write assertion aid).
+ *  Every booked message row's bytes JSON carries ONE random number, minted at
+ *  the write seam — egressAppendTurnBody stamps each op ONCE, BEFORE the batch
+ *  is judged (#9656: stamp first, judge after), so the flow row and the state
+ *  row of the same op book byte-identical bytes. Two effects, both aimed at
+ *  full writes masked as incremental ones:
+ *  - booked rows are never byte-identical: two rows with the same content
+ *    still differ in their nonce, so "crafting identical rows" cannot pass
+ *    for an incremental append;
+ *  - the nonce is a WRITE-TIME identity marker, never content (#9656,
+ *    replacing the old read-back tripwire): an incoming op that already
+ *    carries one — ledger bytes read back and replayed, a fold source whose
+ *    re-render leaked the booked nonce (#9647), or a forged payload — has the
+ *    stale nonce FORCE-STRIPPED and a fresh one minted. A read-back write can
+ *    therefore never book the nonce it read back: every write carries a fresh
+ *    identity, and aligning to the DB's bytes buys the re-writer nothing.
+ *    Intercepting booked-rid rewrites is NOT the nonce's job — the one-shot
+ *    rid check (I) and the armed U-gate (U) in the record leg are; the stamp
+ *    only keeps the identity marker honest.
+ *  The nonce is part of the booked bytes and stays there: every read of the
+ *  tables (egressStateView, egressConversationAtOpSeq) serves it as booked.
+ *  The system row (rid 0) is raw text, not JSON — never stamped; a row whose
+ *  bytes are not a JSON object is left as-is (the nonce is a key INSIDE the
+ *  JSON, and production message rows always are one). */
+const EGRESS_WRITE_NONCE_KEY = "_wn";
+
+// Для сравнения повторного рендера убираем только метку записи верхнего уровня (#9666).
+// Не изменяем сам журнал, вложенные поля, аргументы инструментов и байты без метки.
+export function omitWriteNonce(record: Record<string, unknown>): boolean {
+    const nonce = record[EGRESS_WRITE_NONCE_KEY];
+    if (typeof nonce !== "number" || !Number.isInteger(nonce) || nonce < 1 || nonce >= 2 ** 31) return false;
+    return delete record[EGRESS_WRITE_NONCE_KEY];
+}
+
+function egressContentBytes(bytes: string): string {
+    if (!bytes.includes('"_wn"')) return bytes;
+    let value: unknown;
+    try { value = JSON.parse(bytes); } catch { return bytes; }
+    if (!value || typeof value !== "object" || Array.isArray(value)) return bytes;
+    const record = value as Record<string, unknown>;
+    return omitWriteNonce(record) ? JSON.stringify(record) : bytes;
+}
+
+// #9672: общая проверка для обычного хода, полной и инкрементальной свёртки.
+// Системная строка хранит произвольный текст, а не JSON записи сообщения.
+export function egressContentEq(prev: EgressViewRow, nextBytes: string): boolean {
+    if (prev.bytes === nextBytes) return true;
+    return prev.rid !== 0 && prev.msgid !== EGRESS_SYSTEM_MSGID
+        && egressContentBytes(prev.bytes) === egressContentBytes(nextBytes);
+}
+
+function stampEgressWriteNonce(ops: EgressOp[]): void {
+    for (const op of ops) {
+        // D carries no bytes; rid 0 is the system sentinel (raw text, never JSON).
+        if (op.type === "D" || op.rid === 0) continue;
+        let rec: unknown;
+        try {
+            rec = JSON.parse(op.bytes);
+        } catch {
+            // Not JSON — there is no object to carry a nonce. Production message
+            // rows are always JSON (buildEgressViewRows stringifies the record);
+            // non-JSON ledger bytes are corruption, which the read layer already
+            // fails loud on — the stamp does not second-guess it.
+            continue;
+        }
+        if (rec === null || typeof rec !== "object" || Array.isArray(rec)) continue;
+        const o = rec as Record<string, unknown>;
+        // #9656: an incoming nonce is never content — it is a write marker
+        // that leaked out of a read-back (a fold source re-rendering ledger
+        // bytes, #9647, or a forged payload). Force-strip it and mint a fresh
+        // one: the write books a NEW identity, and the nonce it read back
+        // never rides along. Booked-rid rewrites are intercepted upstream
+        // (the one-shot rid check for I, the armed U-gate for U) — not here.
+        delete o[EGRESS_WRITE_NONCE_KEY];
+        o[EGRESS_WRITE_NONCE_KEY] = randomInt(1, 2 ** 31);
+        op.bytes = JSON.stringify(o);
+    }
+}
+
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that
  *   1. reads the log's cursors,
  *   2. refuses the batch when the log moved since the caller read its
  *      starting point (`guard.baseSeq` = the op_seq the caller's view was
  *      at) — EgressConcurrentWriteError, nothing written;
- *   3. replays the batch on the live view as it is now (refuses a broken
+ *   3. stamps the write nonce — any stale one stripped, a fresh one minted
+ *      (#9656: the stamp runs BEFORE the batch is judged),
+ *   4. replays the batch on the live view as it is now (refuses a broken
  *      batch),
- *   4. appends the batch to the flow AND applies it in place to the state
+ *   5. appends the batch to the flow AND applies it in place to the state
  *      (single source of truth, 7773 — there is no compaction step; a D
  *      deletes its range physically and the flow keeps every row forever).
  * `ops` must be non-empty (the caller returns its own view for an empty
- * diff). Returns the stamped view the tables now hold. */
+ * diff). Returns the replayed view — the stamped bytes the tables now hold
+ * (the stamp precedes the replay, #9656, so the returned view and both
+ * tables carry byte-identical bytes). */
 export function egressAppendTurn(
     db: SqliteDatabase,
     sessionId: string,
@@ -1613,6 +1695,11 @@ export function egressAppendTurnBody(
     if (seqs.opSeq - 1 !== guard.baseSeq) {
         throw new EgressConcurrentWriteError(sessionId, guard.baseSeq, seqs.opSeq - 1);
     }
+    // #9656: stamp FIRST, judge after — the write nonce is minted (any stale
+    // one stripped) BEFORE the one-shot rid check and the replay (the U
+    // judgment) run, so both judge the bytes that will actually be booked
+    // and no booked nonce can ride in on an incoming op.
+    stampEgressWriteNonce(ops);
     const frontier = egressRowHighWater(db, sessionId);
     for (const op of ops) {
         if (op.type === "I" && op.rid !== 0 && op.rid <= frontier) {

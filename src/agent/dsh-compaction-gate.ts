@@ -1,9 +1,8 @@
 // #3662: the always-on half of the #3354 compaction gate. bili-native used to
-// own BOTH the load-time overlay and the service the four web-profile presets
+// own BOTH the load-time overlay and the service the web-profile presets
 // inject — so disabling or kill-switching it removed the service and left the
 // presets pending forever, bricking session creation. The overlay now lives in
-// this separate entry, which has no dependencies of its own and therefore
-// activates whenever the bundle patch / launcher overlay is mounted, whatever
+// this separate entry, which depends only on the preset registry, whatever
 // bili-native's state. It registers the transform and provides the gate
 // service atomically (the #3354 ordering guarantee survives the split);
 // WHETHER the transform actually disables rows is decided per process by the
@@ -20,14 +19,10 @@ import { logHostEvent } from "./host-log.js";
  *  a required `loader` here would restore the #3662 failure mode — this entry
  *  would pend and the presets would keep waiting on a service it never
  *  publishes). */
-export type LoaderFace = { loader?: { entries?: () => Iterable<unknown> } };
-
-type GateContext = CompactionDisableHost & {
-    inject?: (deps: string[], callback: (inner: LoaderFace) => void) => unknown;
-};
+export type LoaderFace = Pick<CompactionDisableHost, "loader">;
 
 export const name = "bili-compaction-gate";
-export const inject: string[] = [];
+export const inject: string[] = ["agentPresets"];
 
 /** Boot-time alarm text for a profile whose host-plane override is gone
  *  (null = the declaration survived, or the row is stock-disabled). */
@@ -38,7 +33,7 @@ export function hostPlaneWarningFor(inner: LoaderFace): string | null {
     return lost.length === 0 ? null : hostPlaneOverrideLostWarning(lost);
 }
 
-export function apply(ctx: GateContext): void {
+export function apply(ctx: CompactionDisableHost): void {
     registerCompactionDisable(ctx);
     ctx.inject?.(["loader"], (inner) => {
         const warning = hostPlaneWarningFor(inner);

@@ -19,6 +19,7 @@ import { migrateSchema } from "../src/storage/schema.js";
 import { UnifiedStore } from "../src/storage/store.js";
 import { planIngest } from "../src/storage/ingest.js";
 import { recordEgressTurn } from "../src/storage/egress-record.js";
+import { planEgressTurn } from "../src/server/egress-turn-planner.js";
 
 const sid = "session-11111111-2222-4333-8444-555555555555";
 const first = "h_1111111111111111", second = "h_2222222222222222", third = "h_3333333333333333";
@@ -80,6 +81,11 @@ test("Миграция сохраняет порядок, байты фото, �
     assert.equal(report.originalActive, 1);
     assert.equal(report.withCoverage, 3);
     assert.equal(JSON.stringify(report).includes(sid), false);
+    UnifiedStore.readStandalone(join(out, "legacy.db"), store => {
+        const row = store.getMessages(sid).find(r => r.msgId === first);
+        assert.ok(row);
+        assert.equal(JSON.parse(row.content).rawResponsesItem.url, `data:image/png;base64,${media}`);
+    });
     const aid = legacyArchiveId(sid);
     UnifiedStore.readStandalone(archive, store => {
         assert.equal(store.hasLegacyTables(), false);
@@ -88,7 +94,7 @@ test("Миграция сохраняет порядок, байты фото, �
         const rows = store.egressStateView(aid);
         assert.deepEqual(rows.map(r => [r.rid, JSON.parse(r.bytes).id, r.role]), [[1, "r1", "user"], [2, "r2", "assistant"], [3, "r3", "tool"]]);
         assert.equal(JSON.parse(rows[0].bytes).imageBase64, media);
-        assert.equal(JSON.parse(rows[0].bytes).rawResponsesItem.url, `data:image/png;base64,${media}`);
+        assert.equal(JSON.parse(rows[0].bytes).rawResponsesItem, undefined);
         assert.equal(JSON.parse(rows[1].bytes).text, '{"x":1}');
         assert.deepEqual(store.egressBlockView(aid).get("b3")?.coveredRanges, [{ start: 1, end: 1 }, { start: 3, end: 3 }]);
     });
@@ -104,8 +110,8 @@ test("Миграция сохраняет порядок, байты фото, �
             assert.equal(store.getSessionExt(sid, "usage:stats"), undefined);
             if (!pass) {
                 assert.equal(store.egressStateMaxSeq(sid), 0);
-                recordEgressTurn({ store, sessionId: sid, prev: undefined, conversation: [{ id: "r1", role: "user", text: "Новая ветка" }],
-                    systemText: undefined, nowMs: 100 });
+                recordEgressTurn(planEgressTurn({ store, sessionId: sid, prev: undefined, conversation: [{ id: "r1", role: "user", text: "Новая ветка" }],
+                    systemText: undefined, nowMs: 100 }));
             }
             assert.equal(store.egressStateView(sid).length, 1);
             const session = createSession(sid);

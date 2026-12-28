@@ -14,14 +14,15 @@ import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, 
 import { renderNudgeText } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import type { BiliMessage } from "acp-kernel/wire";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateRunIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateRunIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { FoundationRejectError } from "../snapshot/plane.js";
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision } from "../server.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange } from "../nudge-decide.js";
+import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { maybeSnapshotView } from "./snapshot-render.js";
+import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
 import { coveredRealHistoryIds, markDirty, type Session } from "../session.js";
@@ -49,7 +50,7 @@ import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSw
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
-import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
+import { EgressAuthorityRejectError, egressStoreMissingMessage, EgressInvariantFaultError, EgressStateCorruptError, EgressStoreMissingError } from "../storage/egress-record.js";
 import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
@@ -104,6 +105,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
 
     // #8970/#6525: read + strip the client msgid carriers before anything reaches upstream.
     const incomingMsgIds = parsed[MSG_IDS_BODY_FIELD];
+    const incomingMsgSeqs = parsed[MSG_SEQS_BODY_FIELD];
     delete parsed[MSG_IDS_BODY_FIELD];
     delete parsed[MSG_SEQS_BODY_FIELD];
 
@@ -125,7 +127,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // marker header.
     const shouldInject = opts.compress.injectTool && (outA.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && a.noToolInject !== true;
     const injectTools = shouldInject && !pluginMode;
-    const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
+    // #5527 × #9633: the eg probe null-marks the conversation array, so the
+    // Responses preamble declarations must ride along separately or the lane
+    // would read "declares no tools" on exactly the plane mode that is on.
+    const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined, deferredPreambleItems: incrHit?.preambleToolItems });
 
     // The conversation field is inbound metadata — derive inbound conversation, count, tail key.
     const convField = inA.conversationField;
@@ -136,10 +141,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // #2798: strip echoed ACP panels / marker reports (shared, keyed by protocol).
     let markerCounts = stripRawStage(parsed, inbound);
     logRawStripCounts(markerCounts, log, sessionId);
-    const egressTailKey = JSON.stringify(parsed[convField] ?? null);
-    if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
-        throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
-    }
+    // #9633/B#1: the tail key is derived AFTER the incremental arm below fills
+    // parsed[convField] with the assembled tail. A deferred/synth body's
+    // conversation field is null until then, so keying the in-flight resend
+    // check here collided every concurrent deferred resend onto the phantom
+    // key "null" (and handed makeEgressDeferHandler the same phantom key).
+    let egressTailKey = JSON.stringify(parsed[convField] ?? null);
     let preparedEgressHandle: EgressPendingTurn | undefined;
     // #9214/#9382: relay outbound plumbing — the OUTBOUND adapter decides
     // (relayOutbound); the spine only carries the decision to the clear block
@@ -172,10 +179,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     try {
         // #8966 egress-plane incremental-resend arm (rid-anchored).
+        // #9633: tryAssembleIncrView returns undefined ONLY for an internalFallback
+        // lane (payload NOT the session conversation — #8991); every session body
+        // assembles (or the assembler throws loudly — the full-parse fallback is
+        // retired).
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
             incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             if (incrView === undefined) {
+                // internalFallback lane (#8991): the payload is not the session
+                // conversation, so the incremental view does not apply — the
+                // legacy parse of the same body serves it (full-parse skip, kept).
                 parsed = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
                 markerCounts = stripRawStage(parsed, inbound);
                 contents = inboundConversation(parsed);
@@ -185,6 +199,13 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 contents = inboundConversation(parsed);
             }
         }
+        // #9633/B#1: parsed now holds the assembled tail (incrView) or the raw
+        // conversation (no incrHit) — key the in-flight resend check off the
+        // REAL tail, not the synth body's null.
+        egressTailKey = JSON.stringify(parsed[convField] ?? null);
+        if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
+            throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
+        }
         // #9214/#9382: the outbound relay decision belongs to the OUTBOUND
         // adapter (relayOutbound) — the spine never names a relay protocol.
         // The fold-flag clear defers to the res-done commit through the
@@ -192,9 +213,25 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // a failed forward leaves the flag set and the retry re-CREATEs).
         relayDecision = incrView !== undefined ? outA.relayOutbound?.({ session, parsed, view: incrView }) : undefined;
         // —— INPUT CONVERSION: wire -> core (inbound adapter) ——
+        // #9434 "no store, no plane" (rule 0 / owner ruling #8991 — fail loud,
+        // never degrade): the egress plane's identity/ref machinery (toCore's ""-id
+        // minting, kernel assignRefs' egress path, stampEgressRids, the record leg)
+        // all REQUIRE the op-log store. When the gate is ON but no store is available
+        // (persistence disabled, sqlite sidecar missing, or a network backend where
+        // egressOpLogStore() is null), an egress-on toCore mints "" ids that assignRefs
+        // then skips, leaving the session with zero refs and a dead compress/fold.
+        // Degrading to off-plane identity would be a silent fallback that hides the
+        // misconfiguration AND writes refs the egress ledger cannot reconcile, so per
+        // rule 0 / #8991 we refuse the turn instead. When a store IS present this is
+        // identical to egressPlaneGateOn() — no behavior change on the normal path.
+        const egressOpLog = getStore().egressOpLogStore();
+        if (egressPlaneGateOn() && egressOpLog === null) {
+            throw new EgressStoreMissingError(egressStoreMissingMessage(sessionId, "turn", getStore().sidecarDownReason()));
+        }
+        const egressPlaneActive = egressPlaneGateOn() && egressOpLog !== null;
         const coreOut = incrView !== undefined
-            ? (inA.incrToCore ? inA.incrToCore(incrView, parsed, { egressPlaneOn: egressPlaneGateOn() }) : { msgs: incrView.core, systemText: incrView.systemText })
-            : inA.toCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+            ? (inA.incrToCore?.(incrView, parsed, { egressPlaneOn: egressPlaneActive }) ?? { msgs: incrView.core, systemText: incrView.systemText })
+            : inA.toCore(parsed, { egressPlaneOn: egressPlaneActive });
         let msgs = coreOut.msgs;
         clientSystem = coreOut.systemText;
         // #9275: did THIS turn's client carry a system? Captured before the
@@ -213,40 +250,100 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         laneState = (coreOut as { laneState?: unknown }).laneState;
         originalMessages = msgs;
         // #6525/#4491/#8804: msgid pin — egress-off plugin lanes only (shared).
-        if (!egressPlaneGateOn() && pluginMode && incomingMsgIds !== undefined && featureEnabled("pluginLaneServerHistory")) {
-            const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
-            const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size;
-            // Короткий хвост legacy может потерять базу, но не содержать битые идентификаторы.
-            if (!wireHit && Array.isArray(incomingMsgIds) && incomingMsgIds.length < msgs.length) {
-                const tail = validateRunIds(incomingMsgIds);
-                if (!tail.ok) throw new FoundationRejectError(tail.reason);
+        // #4316 seq stamps ride the same gate: the lane-spine refactor (1578d3fa8)
+        // dropped the ledger-seq stamping, killing churn-immune coverage on wire
+        // lanes; #9444 restores it (the kernel's coverage intervals key on ledgerSeq).
+        if (!egressPlaneGateOn() && pluginMode && (incomingMsgIds !== undefined || incomingMsgSeqs !== undefined) && featureEnabled("pluginLaneServerHistory")) {
+            if (incomingMsgIds !== undefined) {
+                const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
+                const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size;
+                // Короткий хвост legacy может потерять базу, но не содержать битые идентификаторы.
+                if (!wireHit && Array.isArray(incomingMsgIds) && incomingMsgIds.length < msgs.length) {
+                    const tail = validateRunIds(incomingMsgIds);
+                    if (!tail.ok) throw new FoundationRejectError(tail.reason);
+                }
+                const v = wireHit ? validateWireMsgIds(incomingMsgIds, wireG!, true) : validateMsgIds(incomingMsgIds, msgs.length, true);
+                if (v.ok) {
+                    msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
+                    originalMessages = msgs;
+                } else {
+                    log("warn", "[" + sessionId + "] [msgid] " + inbound + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
+                }
             }
-            const v = wireHit ? validateWireMsgIds(incomingMsgIds, wireG!, true) : validateMsgIds(incomingMsgIds, msgs.length, true);
-            if (v.ok) {
-                msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
-                originalMessages = msgs;
-            } else {
-                log("warn", "[" + sessionId + "] [msgid] " + inbound + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
+            if (incomingMsgSeqs !== undefined) {
+                const sv = validateMsgSeqs(incomingMsgSeqs, msgs.length);
+                if (sv.ok) {
+                    msgs = applyMsgSeqStamps(msgs, sv.seqs);
+                    originalMessages = msgs;
+                } else {
+                    log("warn", "[" + sessionId + "] [seq] ledger seq stamps rejected (" + sv.reason + ") — folding back to unstamped messages (#4316)");
+                }
             }
         }
         // #8312 PRE-KERNEL AUTHORITY SEAM: resolve + swap BEFORE the kernel pass.
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
         let egTailFrom = -1;
-        if (!isTitleGen && egressPlaneGateOn()) {
+        if (!isTitleGen && egressPlaneActive) {
             egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, internalFallback });
-            const st = getStore().egressOpLogStore();
-            if (st) {
-                egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
-                if (egressArmed && egressAuth.swappedCore !== null) {
-                    const swap = egressSwapConsume({ swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom, incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1, msgs });
-                    if (swap.consumed) { msgs = swap.msgs; originalMessages = msgs; egressSwapApplied = true; egTailFrom = swap.egTailFrom; }
-                }
+            // #9434: egressPlaneActive already guarantees the op-log store is present
+            // (the guard above throws when the gate is ON and it is null), so the old
+            // `if (st)` re-check was dead — and a silent-skip shape rule 0 forbids.
+            const st = getStore().egressOpLogStore()!;
+            egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
+            if (egressArmed && egressAuth.swappedCore !== null) {
+                const swap = egressSwapConsume({ swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom, incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1, msgs });
+                if (swap.consumed) { msgs = swap.msgs; originalMessages = msgs; egressSwapApplied = true; egTailFrom = swap.egTailFrom; }
             }
         }
         // #3756 snapshot render + #7439 live rid stamp.
-        let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { incrementalResend: incrView !== undefined });
+        // #4804 WS delta continuation: the session layer short-circuited a
+        // previous_response_id delta onto an augmented body ([...prevOutput,
+        // ...newInput]) and stamped the request with the identitySig of its
+        // last converted message; handle.ts (client entry) resolves that wire
+        // symbol and publishes it as the protocol-neutral LaneArgs fact
+        // wsAnchoredTailSig — this spine never reads wire-transport markers.
+        // The prefix renders from the unified transcript, the whole converted
+        // body rides verbatim as tail — no chain walk. A verification miss
+        // throws the typed fallback error; server.ts rethrows it for anchored
+        // requests and the session layer turns it into the 400 the client
+        // answers with a full replay (lossless recovery). The call site lived
+        // in prepare-responses.ts until the thin-shell refactor (aa89b88ac)
+        // dropped it; restored — issue #9559.
+        // Egress gate: under the egress plane the flow table is the content
+        // authority (#9103) and delta continuation belongs to the ledger delta
+        // lane (#9382) — the legacy unified-transcript renderer must never mix
+        // authorities, so it stands down whenever the plane is active.
+        const wsAnchoredTailSig = !egressPlaneActive ? a.wsAnchoredTailSig : undefined;
+        let stampInput: BiliMessage[];
+        if (wsAnchoredTailSig !== undefined) {
+            const anchored = buildAnchoredView(session, msgs, wsAnchoredTailSig);
+            if (!anchored.ok) throw new SnapshotAnchorFallbackError(anchored.reason);
+            delete session.metadata["snapshotRenderDegradeReason"];
+            session.metadata["snapshotRenderTailStart"] = anchored.tailStart;
+            noteAnchoredRender(session, log);
+            stampInput = anchored.view;
+        } else {
+            stampInput = maybeSnapshotView(session, msgs, { sessionId, pluginMode, egressPlaneActive, log });
+        }
+        let renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, stampInput, undefined, { incrementalResend: incrView !== undefined });
+        // #9493: the stamp is a positional 1:1 map over its input. When its
+        // input IS `msgs` (the normal path — maybeSnapshotView only hands
+        // back a different array when a live snapshot render fired), flow
+        // the stamped ids back into the array in place. `msgs` is the very
+        // array `originalMessages` and the responses projection reference,
+        // and the wire reconstruction reconciles projection↔core BY ID:
+        // without this sync every projection msg stays on the codec's ""
+        // marker while every core msg carries r<rid>, so each client
+        // message fails the id match and is sent a SECOND time (phantom
+        // image copies, split parts). Id-only, in place — the kernel
+        // mutates its own copies of renderMsgs afterwards, so object
+        // identity must not leak between the two views.
+        if (stampInput === msgs) {
+            for (let i = 0; i < msgs.length && i < renderMsgs.length; i++) {
+                if (msgs[i]!.id !== renderMsgs[i]!.id) msgs[i]!.id = renderMsgs[i]!.id;
+            }
+        }
         if (laneState !== undefined && inA.rebindLaneState) {
             laneState = inA.rebindLaneState(laneState, renderMsgs);
         }
@@ -260,7 +357,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const absorbActive = absorbBlock?.enabled === true && shouldInject && !isCompactionTrigger && !egMode;
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
-        const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() };
+        const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneActive };
         const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide });
         // #9389 review: the old producer also skipped the fold-call reconcile on
         // the PROMPT form (aa89b88^ prepare-responses.ts:631 gated it with
@@ -346,11 +443,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const establishedHead = egressAuth !== null && egressAuth.base.some((r) => r.rid === 0);
         systemToBook = shouldBookSystemHead({ clientProvidedSystem, egressArmed, establishedHead }) ? bookedSystem : "";
         if (!isTitleGen && egressPlaneGateOn()) {
-            const st = getStore().egressOpLogStore();
-            if (st) {
-                recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, reanchor: incrView?.reconcile === true, reconcileAnchorRid: incrView?.reconcileAnchorRid, conversation: withoutTurnSeparators(egressMessages), systemText: systemToBook, systemInput: clientProvidedSystem ? clientSystem : "", deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
-                egressRecordOk = recorded !== null;
-            }
+            // #9434: the guard above throws when the gate is ON and the store is null,
+            // so st is guaranteed here — the old `if (st)` skip was dead (a silent-skip
+            // shape rule 0 forbids). Record unconditionally.
+            const st = getStore().egressOpLogStore()!;
+            recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, reanchor: incrView?.reconcile === true, reconcileAnchorRid: incrView?.reconcileAnchorRid, conversation: withoutTurnSeparators(egressMessages), systemText: systemToBook, systemInput: clientProvidedSystem ? clientSystem : "", deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
+            egressRecordOk = recorded !== null;
         }
         // #9214/#9382: a fold re-anchor forces CREATE; the adapter's
         // commitReanchor defers the flag clear to here — the res-done commit
@@ -386,6 +484,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // Nudge — protocol-agnostic decision; the outbound adapter places the text.
         if (willInjectNudge && turn.nudge) {
             const useDecide = decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
+            // #9444: which injection arm fired — drives the observability event kind
+            // (fallback / directive / advisory). Re-wired after #9174 (1578d3fa8)
+            // dropped the thick lane adapters' nudgePostInject hooks without
+            // re-emitting from the spine, leaving emitNudgeInjected with zero callers.
+            let nudgeKind: "advisory" | "directive" | "fallback" | undefined;
             const render = () => {
                 const rendered = renderNudgeText(turn.nudge!, prompts, surface?.nudgeSections, outbound);
                 if (!rendered.text) return undefined;
@@ -393,6 +496,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 return withBreakerRescueSuffix(session, withMarkerIntegrityNote(drained, visibilityMarkers));
             };
             if (useDecide && ladderMode(session.metadata) === "fallback") {
+                nudgeKind = "fallback";
                 consumeFallback(session.metadata);
                 try { const t = render(); if (t !== undefined) { nudgeText = t; nudgeOutcome = "injected"; } else nudgeOutcome = "skipped"; }
                 catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + outbound + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
@@ -408,12 +512,28 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                     if (span) {
                         const drained = withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config));
                         nudgeText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(drained, visibilityMarkers));
+                        nudgeKind = "directive";
                         nudgeOutcome = "injected";
                     } else { nudgeOutcome = "skipped"; log("info", "[" + sessionId + "] [acp-decide] yes but no live range left to target — skipping injection"); }
                 } else { nudgeOutcome = "vetoed"; log("info", "[" + sessionId + "] [acp-decide] tier-1 nudge arm not injected (" + (outcome.kind === "failed" ? "decision failed: " + outcome.detail : "model declined") + ") — nothing sent this round"); }
             } else {
+                nudgeKind = "advisory";
                 try { const t = render(); if (t !== undefined) { nudgeText = t; nudgeOutcome = "injected"; } else nudgeOutcome = "skipped"; }
                 catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + outbound + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
+            }
+            // #9444: re-emit the nudge observability bus event from the spine. The
+            // text is the exact string the outbound adapter places on the wire
+            // (lane-converters append nudgeText verbatim as the trailing user
+            // message), so the event stays byte-identical to what the model reads.
+            if (nudgeOutcome === "injected" && nudgeText !== undefined && nudgeKind !== undefined) {
+                emitNudgeInjected({
+                    sessionId,
+                    protocol: outbound,
+                    kind: nudgeKind,
+                    text: nudgeText,
+                    ts: Date.now(),
+                    ...nudgeDebugMeta(turn.nudge, renderMsgs),
+                });
             }
         } else if (emergencyPressureHeld) {
             nudgeOutcome = "gated";
@@ -423,6 +543,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (err instanceof EnvelopeRejectError) throw err;
         if (err instanceof FoundationRejectError) throw err;
         if (err instanceof EgressAuthorityRejectError) throw err;
+        if (err instanceof EgressStoreMissingError) throw err;
         if (err instanceof IncrementalResendError) throw err;
         if (err instanceof EgressStateCorruptError) throw err;
         if (err instanceof EgressInvariantFaultError) throw err;
@@ -495,7 +616,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks };
+    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks, laneState, opts, upstreamOrigin };
     return {
         body: JSON.stringify(rebuilt),
         parsedBody: rebuilt,

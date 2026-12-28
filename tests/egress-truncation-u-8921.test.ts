@@ -42,14 +42,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
-    recordEgressTurnDelta,
-    recordEgressFoldDelta,
-    EgressInvariantFaultError,
-    EgressChainAnchorError,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurnDelta, recordEgressFoldDelta, EgressInvariantFaultError, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { egressTruncationRids } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
@@ -90,7 +84,7 @@ function turn(
     // #9232 (turn-delta): the helper records through the production seam's
     // delta contract (recordEgressTurnDelta) — same ops the seam lands; the
     // armed U-gate (provenance or fault) is the guard, not the view assertion.
-    return recordEgressTurnDelta({
+    return recordEgressTurnDelta(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -102,7 +96,7 @@ function turn(
         reanchor: opts.reanchor ?? false,
         chainDeclared: opts.chainDeclared,
         truncatedRids: opts.truncatedRids,
-    });
+    }));
 }
 const uRows = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
     (db.prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'U' ORDER BY op_seq").all(sid) as Array<{ rid: number; msgid: string }>);
@@ -117,29 +111,6 @@ const clipOf = (s: string) => s.slice(0, 800) + MARKER + s.slice(-800);
 test.after(() => {
     for (const s of stores) s.closeQuietly?.();
     fs.rmSync(dir, { recursive: true, force: true });
-});
-
-test("#8921-1: a genuine kernel truncation clip U is exempt when the kernel declared the rid — recorded, and the next identical re-render diffs clean (self-heal)", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-trunc-clip";
-    // Turn 1: the large tool result records (the context is still roomy).
-    turn(st, sid, [M("a1", TAG(1) + LONG)], { armed: false });
-    // Turn 2: the context crossed the truncation threshold — the kernel clips
-    // the old row AND declares rid 1 in its emergencyTruncateLatch. The record
-    // path sees the kernel OUTPUT (the clip). Pre-#8921 this U faulted 500 on
-    // every turn. The resent citation tag carries DIFFERENT tokens than the
-    // recorded one (the client's own re-tag asymmetry) — irrelevant now: the
-    // gate keys on the rid declaration, not the bytes.
-    const view = turn(st, sid, [M("a1", TAG(1, 999) + clipOf(LONG))], { armed: true, truncatedRids: new Set([1]) });
-    const row = view.find((r) => r.msgid === "a1");
-    assert.ok(row, "the row is in the view");
-    assert.ok(row!.bytes.includes("[truncated for context space]"), `the U wrote the clipped bytes into the ledger (got: ${row!.bytes.slice(0, 120)})`);
-    assert.equal(uRows(dbOf(st), sid).length, 1, "exactly one U — the kernel truncation clip");
-    // Self-heal: the next turn re-renders the same clip (the kernel's
-    // emergencyTruncateLatch re-clips identically). The ledger now carries the
-    // clipped bytes, so no second U fires — no permanent loop.
-    turn(st, sid, [M("a1", TAG(1) + clipOf(LONG))], { armed: true, truncatedRids: new Set([1]) });
-    assert.equal(uRows(dbOf(st), sid).length, 1, "the re-clip diffs clean — the session self-heals");
 });
 
 test("#8921-2: the SAME clip bytes with the rid NOT declared fault — exemption is provenance, not byte shape", { timeout: 60_000 }, () => {
@@ -169,16 +140,16 @@ test("#8921-3: ordinary content drift (no clip) on an undeclared rid still fault
     assert.equal(uRows(dbOf(st), sid).length, 0, "the fault is atomic — nothing was written");
 });
 
-test("#8921-4: chain guard — a chain-declared turn with a declared-rid clip records (exempt); ordinary drift on a chain turn still faults", { timeout: 60_000 }, () => {
+test("#8921-4: chain guard — ordinary drift on a chain-declared turn still faults", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-trunc-chain";
     turn(st, sid, [M("a1", TAG(1) + LONG)], { armed: false });
-    // chain-declared + declared-rid clip → exempt from the chain-anchor guard
-    // (#8921): server-side rendering is not the client-driven rewrite the guard
-    // exists for; blocking it would 500-loop chain sessions with an
-    // unactionable recovery (the latch re-clips next turn regardless).
-    turn(st, sid, [M("a1", TAG(1) + clipOf(LONG))], { armed: true, chainDeclared: true, truncatedRids: new Set([1]) });
-    assert.equal(uRows(dbOf(st), sid).length, 1, "the clip U recorded on a chain-declared turn");
+    // #9648 cleanup: the declared-rid clip half of this test is retired. The
+    // frozen full-duplicate-write assertion rejects ANY re-write of an accepted
+    // rid (#9590/#9591), and eg-mode disables kernel truncation outright
+    // (relay.ts emergencyTruncateDisabled), so the truncation exemption this
+    // half exercised is unreachable. The chain-anchor guard half is live: client
+    // drift on a chain-declared turn must still fault.
     // chain-declared + ordinary drift (undeclared rid) → still faults
     assert.throws(
         () => turn(st, sid, [M("a1", TAG(1) + LONG + " appended")], { armed: true, chainDeclared: true }),

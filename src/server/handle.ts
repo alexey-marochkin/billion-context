@@ -5,8 +5,8 @@ import { Readable } from "node:stream";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
-import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, extractSystem, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
+import { defaultPrompts, type CompressionCore, type Config, type CoreMessage, type PackSurface, type Prompts } from "acp-kernel";
+import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
@@ -34,6 +34,7 @@ import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { attachClientEntrySections, attachCodexPromptForge, runClientEntry } from "./client-entry.js";
+import { wsAnchoredPayload } from "./snapshot-render.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, kimiMetadataUserId, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -51,7 +52,7 @@ import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../p
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
 import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
-import { isThreadsBody, threadsBetaToDecline } from "./threads-lane.js";
+import { threadsBetaToDecline } from "./threads-lane.js";
 import { resetResponsesWireTail } from "./responses-delta-lane.js";
 import { clearEgressPending } from "./egress-pending.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
@@ -71,7 +72,7 @@ import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoMo
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
-import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
+import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isAuxiliarySidecarByHeaders, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACT_HEADER, DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshCompactHeaderDeclared, dshPassthroughGuardStats, isDshCompactionCallDecisive } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
@@ -79,10 +80,10 @@ import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
-import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
-import { materializeDeferredBody, prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
+import { prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
@@ -964,7 +965,6 @@ async function handleRequest(
             const incrResult = streamScan
                 ? probeStreamedBody(streamScan, streamed, protocol, {
                     protocol,
-                    hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                     pfOwned: false,
                     responsesCompact: false,
                 })
@@ -999,28 +999,33 @@ async function handleRequest(
         // JSON.parses all of it each turn. This probe locates the fork anchor
         // by the server-issued ACP rid tag the client echoed back — NEVER by
         // byte prefix, which churns — so the lane prepare can take the prefix
-        // from the egress ledger and decode ONLY the delta tail. Two outcomes
-        // (#9072-H1): a GATE MISS — NO anchor (cold start / the whole
-        // conversation), no safe identity, wrong lane — returns null and falls
-        // through to the legacy full parse below, byte-identical to the pre-#8966
-        // behavior (an anchor-less body IS the full conversation, so a full parse
-        // loses nothing). An ANCHORED REJECTION — ambiguous anchor, oversized
-        // tail, anchor on a non-server-reply element, undecodable system —
+        // from the egress ledger and decode ONLY the delta tail.
+        // #9633 retired the full-parse fallback: a session-shaped body NEVER
+        // returns null. Outcomes now: a GATE MISS — wrong lane (pf-owned,
+        // responses-compact), an auxiliary sidecar, plane OFF — returns null and
+        // the legacy parse below still serves it (those bodies are not the
+        // session conversation). An ANCHORED or ANCHOR-LOST body VERIFIES or
         // THROWS IncrementalResendError (loud 500): a body that carries an anchor
         // may be a client-truncated [anchor+delta] whose prefix lives ONLY in the
-        // ledger, and a full parse would silently drop it (rule 0). A
-        // stale/absent anchor is still detected later, at assemble time, where
+        // ledger, and a full parse would silently drop it (rule 0). A body with
+        // NO anchor and NO model reply returns a BOOTSTRAP hit — the whole
+        // conversation is the incremental tail; assemble books it ONLY against
+        // an empty ledger and rejects loudly against a non-empty one (#9604).
+        // A stale/absent anchor is still detected later, at assemble time, where
         // it THROWS as well.
         // B#1: countTokens is a consumer of the (possibly synthesized) body
-        // that the other deferred-body consumers already exclude; a >1MiB
+        // that the other deferred-body consumers already exclude; a large
         // countTokens body carrying a wire anchor would otherwise arm the
         // probe and hand prepareCountTokens a messages:null synth (count~0 or
         // an upstream 400). Keep countTokens on the legacy full parse.
-        if (!bodyParseDeferred && protocol !== null && !countTokens) {
+        // #9633/#9000: auxiliary sidecars (zcode aux / grok / codebuddy aux —
+        // the same header set the streaming path excludes) never arm the probe:
+        // their payload is not the session conversation, so it must not be
+        // deferred to a synth nor bootstrapped into the ledger.
+        if (!bodyParseDeferred && protocol !== null && !countTokens && !isAuxiliarySidecarByHeaders(req.headers)) {
             const incrResult = probeIncrResend({
                 gate: {
                     protocol,
-                    hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                     pfOwned: pfProto && !egressPlaneGateOn(), // #8994: pf forced off under eg mode
                     responsesCompact,
                 },
@@ -1035,27 +1040,15 @@ async function handleRequest(
             }
         }
         if (!bodyParseDeferred) {
+            // #9633: the full parse below serves ONLY the gate-miss bodies above
+            // (wrong lane / sidecar / plane OFF) and bodies the probe could not
+            // span-scan (envelope shapes, malformed JSON). A session-shaped body
+            // never reaches here: the probe armed it or threw.
             try {
                 parsed = JSON.parse(bodyText);
             } catch {
                 parsed = null;
             }
-        }
-        // #9214: an Anthropic threads-continue carries ONLY the turn's delta
-        // (the upstream holds the thread history). It has no <bili-anchor> tag,
-        // so the ACP incremental probe above misses it. Detect it here and route
-        // it to the threads assembly path (seed = the whole ledger, tail = the
-        // delta), so the seam / kernel / record legs reuse the same incremental
-        // machinery as an ACP resend. A threads-CREATE is the full history and
-        // falls through to the normal full parse (no hit).
-        if (
-            egressPlaneGateOn() &&
-            protocol !== null && protocol === "anthropic" && !bodyParseDeferred &&
-            parsed !== null && isThreadsBody(parsed) &&
-            (parsed as { thread?: { type?: string } }).thread?.type === "continue"
-        ) {
-            const anth = parsed as AnthropicRequestBody;
-            incrHit = threadsProbeHit(((anth.messages ?? []) as unknown[]), extractSystem(anth.system) ?? "", protocol);
         }
         }
     } else if (streamed) {
@@ -1759,6 +1752,7 @@ async function handleRequest(
         // proxy-mode traffic never reaches it because the plugin header gate
         // fails first).
         const sideAgent = pluginRequestAgentHeader(req.headers);
+        const toolPreamble = incrHit?.preambleToolItems;
         // #5135: claude code session-title sidecar (proxy mode, header-less):
         // fires ~1ms ahead of the first main turn under the SAME
         // x-claude-code-session-id. Recognize it by shape so it neither claims
@@ -1863,13 +1857,13 @@ async function handleRequest(
         // isZcodeAuxRequest doc comment in src/server/side-request.ts.
         const zcodeAuxSidecar = isZcodeAuxRequest(req.headers);
         const sideRequestLike = !countTokens && !responsesCompact && protocol !== null
-            && (isSideRequest(parsed, declaredPiMainTurn ? "main" : sideAgent, declaredPurpose)
+            && (isSideRequest(parsed, declaredPiMainTurn ? "main" : sideAgent, declaredPurpose, toolPreamble)
                 // #2503: dsh title sidecar — its output budget grew past the
                 // <=200 heuristic on dsh 0.2.1-alpha.2 (preset 64 -> 4096);
                 // recognize it by system text so it keeps the raw key instead
                 // of forking onto a persisted |sub: ghost (#2241 scenario A).
                  || (pluginAgentHeader(req.headers) === "dsh" && sideAgent !== "main"
-                     && isDshTitleRequest(parsed))
+                     && isDshTitleRequest(parsed, toolPreamble))
                  // #4438: dsh auto-review sidecar (classifyRisk). Live-stamp gate
                  // like the title clause: an UNSTAMPED review already keys verbatim
                  // here (dshPersona is false without the header), so this disjunct
@@ -2213,11 +2207,32 @@ async function handleRequest(
         let affinityMessagesCache: unknown[] | null = null;
         const affinityMessageList = (): unknown[] => {
             if (affinityMessagesCache !== null) return affinityMessagesCache;
-            const raw = protocol === "responses"
+            let raw: unknown = protocol === "responses"
                 ? ((parsed as { input?: unknown }).input ?? [])
                 : protocol === "google"
                   ? ((parsed as GoogleRequestBody).contents ?? [])
                   : ((parsed as { messages?: unknown }).messages ?? []);
+            // #9438: the #8966 incremental-resend probe synthesizes a deferred
+            // body whose message array is null when it arms on a rid-anchored
+            // replay (the lane then decodes the delta tail from the ledger, not
+            // the body). Resume detection still needs the REAL conversation
+            // message list, so fall back to the raw request body — which the
+            // non-streaming arm retains even on a probe hit (bodyText is only
+            // cleared when NOT deferred). A fork child replaying its parent's
+            // history is a NEW session, not an incremental resend of an
+            // established one, so its affinity list must come from the body,
+            // not the synth. Off-plane bodies carry a real array and never hit
+            // this branch.
+            if (bodyText !== undefined && (!Array.isArray(raw) || raw.length === 0)) {
+                try {
+                    const reparsed = JSON.parse(bodyText) as Record<string, unknown> | null;
+                    if (reparsed !== null && typeof reparsed === "object") {
+                        raw = protocol === "responses" ? reparsed.input
+                            : protocol === "google" ? reparsed.contents
+                            : reparsed.messages;
+                    }
+                } catch { /* unparseable body — leave raw non-array, cache stays [] */ }
+            }
             affinityMessagesCache = Array.isArray(raw) ? raw : [];
             return affinityMessagesCache;
         };
@@ -2486,14 +2501,7 @@ async function handleRequest(
                 ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
                 ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
-        } else if (clientProvided && zcodeMemory === undefined &&
-            // KDD #25 (discussions/7735): an egress-on session resolves identity
-            // from the op log + its sessions identity row, not from the
-            // content-chain map — skip the #1486 identified-client tracking for
-            // it (the 1.8 MB prefix-affinity kv blob stays out of an eg
-            // database). Anonymous clients keep writing: they have no other
-            // identity source and availability outranks retirement.
-            !(session.metadata?.["egressAuthority"] === true && egressPlaneGateOn())) {
+        } else if (clientProvided && zcodeMemory === undefined) {
             // #1486: track identified clients' chains too, so a resume that
             // forks a NEW client id (cc --resume) can be matched back to its
             // parent across requests and proxy restarts (the #499 snapshot
@@ -2511,8 +2519,19 @@ async function handleRequest(
                 //  re-anchored — its depth counts raw wire messages, not
                 //  neutral turns, so the append-only comparison would
                 //  misjudge a version migration as a shrink.
+                // KDD #25 (discussions/7735): an egress-on session resolves
+                //  identity from the op log, not the content-chain map. Note a
+                //  MINIMAL anchor anyway (#9438) so resume detection works —
+                //  findResumeParent matches on depth+tailHash only. Keep the
+                //  tail-fragment detail out, and trim the per-item window to a
+                //  16-item diagnostic tail (diagnoseResumeMiss samples it for
+                //  divergence reporting; resume matching never reads itemHashes),
+                //  so the heavy prefix-affinity blob stays out of an eg database.
+                //  Anonymous clients keep the full fingerprint (no other
+                //  identity source; availability outranks retirement).
+                const egressOnAnchor = session.metadata?.["egressAuthority"] === true && egressPlaneGateOn();
                 if (!tracked || tracked.hv !== 2 || fp.depth >= tracked.depth) {
-                    prefixAffinity.note(sessionId, fp.depth, fp.tailHash, fp.itemHashes, true, undefined, undefined, fp.normTailHash, fp.tailFrags);
+                    prefixAffinity.note(sessionId, fp.depth, fp.tailHash, egressOnAnchor ? fp.itemHashes.slice(-16) : fp.itemHashes, true, undefined, undefined, egressOnAnchor ? undefined : fp.normTailHash, egressOnAnchor ? undefined : fp.tailFrags);
                     scheduleAffinityPersist();
                 }
             }
@@ -2891,13 +2910,16 @@ async function handleRequest(
         // record the parent link once — normally on the child's first request,
         // but the register POST can land AFTER it (the extension flips
         // tools-ready before the register completes), so late requests of the
-        // same session may record it (#1362). No state is copied — acp-kernel's
-        // syncBlocks deactivates blocks whose source messages are absent from
-        // the child's wire, so seeding blocks into an empty-history child never
-        // sticks. Instead decompress/search_context fall back to the linked
+        // same session may record it (#1362). maybeAdoptDerivedFork below runs
+        // the link: a derived child is a read-time REFERENCE to its parent, not
+        // a continuation, so it inherits nothing — under egress it does NOT copy
+        // the parent's ledger or adopt its rid space (inherit:false, #1333);
+        // off-plane no block state is seeded either — acp-kernel's syncBlocks
+        // deactivates blocks whose source messages are absent from the child's
+        // wire. Either way decompress/search_context fall back to the linked
         // parent chain at read time (src/decompress-shared.ts, depth cap 8).
-        // Late binding is harmless (the link copies nothing at link time), so
-        // the gate is idempotence, not first-request. Runs AFTER the #1486
+        // The gate is link-once (derivedFromSessionId === undefined), not
+        // first-request, so a late register still links. Runs AFTER the #1486
         // resume match above: a replay-fork child that already inherited has
         // derivedFromSessionId set and skips this link.
         if (derivedParent !== undefined && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined) {
@@ -2996,20 +3018,6 @@ async function handleRequest(
         }
         // Memory workers retain the parent's host-side tool binding, not the internal child id.
         const pluginMode = zcodeMemory === undefined && pluginAgent !== undefined && !pluginLaneDegraded(session) && !subagentFallback.present && !compressionProxy;
-        // #9373: record the compression channel the model lane just decided, on the
-        // session itself (persisted in sessions.metadata_json). The fold-booking path
-        // (handlePluginTool) runs in its own request context and sees NONE of the
-        // per-request signals above (no headers, no subagent fallback); it reads this
-        // stamp to choose where the summary's wire carrier lives — the client's
-        // compress tool-call pair when the plugin lane owns compression (the pair is
-        // re-sent every turn and carries the summary in its arguments), or the
-        // acp_summary ledger row when the proxy owns it (the tool call is ephemeral
-        // there, so the carrier row is the summary's only landing spot).
-        const compressChannel: "plugin" | "proxy" = pluginMode ? "plugin" : "proxy";
-        if (session.metadata.compressChannel !== compressChannel) {
-            session.metadata.compressChannel = compressChannel;
-            markDirty(session);
-        }
         // internalFallback = lanes whose payload is NOT the session's echoed conversation
         // (#9006). They stay UNARMED (#8854 review P0-2/P1-1): pairing a non-echo payload
         // against the session's ledger would feed the model wrong bytes. The verdict is
@@ -3107,7 +3115,7 @@ async function handleRequest(
         // the extraction response, not a main turn, and seeding
         // outputBudgetHighWater from it would poison the first starved restore
         // (same class as the #1897/#2500 skip).
-        const structuredOutputUtility = isStructuredOutputCall(parsed);
+        const structuredOutputUtility = isStructuredOutputCall(parsed, toolPreamble);
         // #6636: a tool-less audio-output request (TTS on the chat wire) is
         // the same category — a one-shot utility call under the main session
         // id. It rides the #388 side passthrough via isSideRequest, and must
@@ -3115,7 +3123,7 @@ async function handleRequest(
         // spoken reply, not a main turn, and seeding
         // outputBudgetHighWater from it would poison the first starved
         // restore (same class as the #1897/#2500/#5073 skip).
-        const audioOutputUtility = isAudioOutputCall(parsed);
+        const audioOutputUtility = isAudioOutputCall(parsed, toolPreamble);
         // #546: restore a client-shrunk output budget BEFORE the side gate so a
         // tool-carrying main request re-enters the pipeline at full budget (see
         // restoreOutputBudget for the starvation mechanism). #1665/#1840: the
@@ -3127,14 +3135,14 @@ async function handleRequest(
         // outputBudgetHighWater from it would poison the first starved restore
         // (title requests arrive FIRST, at session start). Starved all-bili requests
         // never reach here demoted: stripLeakedBiliTools vetoes them per #546.
-        if (!demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility) {
+        if (!sideRequestLike && !demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility) {
             // #3438: the dsh host contract (pi-ai buildBaseOptions) stamps the model-declared
             // maxTokens on every main turn, so on this lane a below-ceiling tool-carrying
             // budget is a raw-history collapse, not intent — arm the mid-band rescue.
             // The plugin-stamped lane is the live path; the clientHint arm is defensive —
             // it matches only if some dsh build's wire identity is literally "dsh".
             const dshRestoreLane = pluginAgent === "dsh" || session.metadata.clientHint === "dsh";
-            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), dshRestoreLane);
+            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), dshRestoreLane, toolPreamble);
         }
         // #896: the per-scope output-headroom cap (compress.outputHeadroomMaxPct,
         // three-level merge; default 0.25, aligned with billion-context-pi).
@@ -3316,7 +3324,7 @@ async function handleRequest(
         // dsh 0.2.1-alpha.2 (preset maxOutputTokens 64 -> 4096); recognize it by
         // system text so it keeps the raw key instead of forking onto a persisted
         // |sub: ghost (#2241 scenario A). Explicit main intent still vetoes.
-        const dshTitleSidecar = pluginAgentHeader(req.headers) === "dsh" && requestAgent !== "main" && isDshTitleRequest(parsed);
+        const dshTitleSidecar = pluginAgentHeader(req.headers) === "dsh" && requestAgent !== "main" && isDshTitleRequest(parsed, toolPreamble);
         // #4438: the review blob must ride the #388 passthrough (kernel state
         // untouched, usage never settles the main baseline) regardless of stamp.
         // Shape + dsh EVIDENCE: the live plugin stamp, or the session's sticky
@@ -3341,7 +3349,7 @@ async function handleRequest(
         // #5135: ccTitleSidecar joins the intent set so the title call rides
         // the #388 passthrough (kernel state untouched) like every other
         // recognized side request.
-        const sideIntent = isSideRequest(parsed, declaredPiMainTurn ? "main" : requestAgent, declaredPurpose) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
+        const sideIntent = isSideRequest(parsed, declaredPiMainTurn ? "main" : requestAgent, declaredPurpose, toolPreamble) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
             || grokAuxSidecar || mcodeTitleSidecar || mcodeOneShotSidecar || gooseSingleShotSidecar || codebuddyCompactionSidecar || codebuddyAuxSidecar || opencodeTitleSidecar || zcodeAuxSidecar;
         // #388/#2157 follow-up: side requests must not touch kernel state under
         // a public-fork receipt either. The receipt's first-request check above
@@ -3758,7 +3766,8 @@ async function handleRequest(
                 respondFailFast: boolean,
                 overflowWindow?: number,
                 isReprepare?: boolean,
-            ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow, isReprepare) => {
+                isOverflowRefold?: boolean,
+            ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow, isReprepare, isOverflowRefold) => {
                 // #9389 client entry: the compaction form detected for this
                 // request (trigger/prompt) — the lane spine consumes it as the
                 // protocol-neutral LaneArgs.compactionForm (skip the compaction
@@ -3900,17 +3909,12 @@ async function handleRequest(
                         laneStream = (work as AnthropicRequestBody).stream === true;
                         laneNativeWindow = opts.modelContextLimit ?? 0;
                     } else if (protocol === "openai") {
-                        // #7398 perf: handle.ts may have deferred the full JSON.parse
-                        // (the conversation array is still the null marker). Materialize
-                        // it back preserving wire key order.
-                        let body = work as OpenAIRequestBody;
-                        if (bodyParseDeferred && !Array.isArray(body.messages)) {
-                            const text = bodyText !== undefined ? bodyText : incrHit !== undefined ? await incrHit.body.fullText() : undefined;
-                            if (text !== undefined) {
-                                const full = JSON.parse(text) as OpenAIRequestBody;
-                                body = materializeDeferredBody(body, Object.keys(full), full.messages);
-                            }
-                        }
+                        // #9633: the #7398 materialize fallback is retired with the
+                        // full-parse path — a deferred openai body reaches the lane
+                        // through the incremental view (runLane overwrites the
+                        // conversation field with the assembled tail), never through
+                        // a re-parse of the full body text here.
+                        const body = work as OpenAIRequestBody;
                         laneParsed = body as Record<string, unknown>;
                         laneModel = typeof body.model === "string" ? body.model : "";
                         laneStream = body.stream === true;
@@ -3933,6 +3937,12 @@ async function handleRequest(
                         // byte-passthrough) — published here so the spine never
                         // reads a marker header.
                         noToolInject: wireFamily === "zed",
+                        // #4804 WS delta continuation: the responses-WS session
+                        // layer stamps the tail identitySig on the request it
+                        // synthesizes; resolve the wire symbol HERE (client
+                        // entry) and publish the neutral fact, so the spine
+                        // never reads a wire-transport marker (#9559).
+                        wsAnchoredTailSig: !pluginMode ? wsAnchoredPayload(req)?.tailSig : undefined,
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
@@ -4030,7 +4040,16 @@ async function handleRequest(
                     // array, so id space and pixels share one projection.
                     // Bypass/degraded lanes return empty originalMessages:
                     // they keep the wire-conversion path.
-                    const coreImages = prepared.originalMessages ?? [];
+                    // #9443: on the egress plane the kernel indexes the STAMPED
+                    // projection (renderMsgs, r<rid> ids) while
+                    // prepared.originalMessages is the PRE-stamp conversion output —
+                    // idless bodies mint "" (#8949), so byRaw[r<rid>] lookups miss and
+                    // the index stays empty. judgeBaseline === renderMsgs whenever this
+                    // turn rewrote the view (#4241), which egress stamping always does;
+                    // it is the pre-fold stamped projection that shares the kernel's id
+                    // space. Fall back to originalMessages on client-authoritative turns
+                    // (egress off / unpinned), where the two already share an id space.
+                    const coreImages = (prepared.judgeBaseline ?? prepared.originalMessages ?? []) as CoreMessage[];
                     session.incomingImageIndex = coreImages.length > 0
                         ? refreshIncomingImageIndexFromCores(coreImages, session.state, session.id, session.incomingImageIndex)
                         : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
@@ -4057,7 +4076,7 @@ async function handleRequest(
                     selfHealRoundDone = true;
                     evaluateSelfHealRound(session, {
                         pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined,
-                        biliToolsDeclared: biliToolsDeclaredOnWire(parsed, protocol),
+                        biliToolsDeclared: biliToolsDeclaredOnWire(parsed, protocol, undefined, incrHit?.preambleToolItems),
                         nudgeActive: prepared.nudgeOutcome === "injected" || prepared.nudgeOutcome === "gated",
                         biliToolUses: countBiliToolUses(prepared.processedMessages),
                         degradeAvailable: opts.compress.injectTool && !knobNoInjectTool(),
@@ -4127,6 +4146,14 @@ async function handleRequest(
                         log,
                         instanceId,
                         v1Meta,
+                        // #9338: ONLY the explicit overflow-refold marker (the
+                        // pipeline's 4th arg, set by the overflowRefold hook)
+                        // may fold despite the spent one-shot preflight gate.
+                        // #9392's continuation re-anchor also re-prepares with
+                        // isReprepare=true, but its rejection is a lost wire
+                        // anchor, not a proven context wall — it must respect
+                        // the spent gate, so it passes no isOverflowRefold.
+                        isOverflowRefold === true,
                     );
                     if (isPreflightFailFast(outcome)) {
                         // #301: the payload still overflows the window and
@@ -4331,11 +4358,27 @@ async function handleRequest(
                           // missing client id channel, and relay swallows the fault
                           // — the client eats the original overflow 400 and the
                           // first message that needs folding can never ship.
-                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow, true));
-                          if (!next || String(next.body) === String(pendingForward.body)) return null;
-                          pendingForward.body = next.body;
-                          pendingForward.prepared = next.prepared;
-                          return next;
+                          // 4th arg: explicit #9338 overflow-refold marker — this
+                          // hook is the ONLY caller allowed to bypass the spent
+                          // one-shot preflight gate (see preflightCompressIfNeeded).
+                          // #9568: "changed body" is not the resend trigger — a
+                          // RENDER drift (truncate-tools marker, nudge wording)
+                          // alone made forward() re-send a payload that shrank
+                          // zero tokens and burned a second upstream round-trip.
+                          // The refold must have COMMITTED a fold (compressionCount
+                          // grew) to justify the resend; the byte-compare stays as
+                          // the degenerate-case guard. The counter is read inside
+                          // the lock so a concurrent compress cannot be
+                          // misattributed to this refold.
+                          const outcome = await withSessionLock(session, async () => {
+                              const foldsBefore = session.state.stats?.compressionCount ?? 0;
+                              const r = await runPreparedPipeline!(false, realWindow, true, true);
+                              return { r, folded: (session.state.stats?.compressionCount ?? 0) > foldsBefore };
+                          });
+                          if (!outcome.r || !outcome.folded || String(outcome.r.body) === String(pendingForward.body)) return null;
+                          pendingForward.body = outcome.r.body;
+                          pendingForward.prepared = outcome.r.prepared;
+                          return outcome.r;
                       }
                     : undefined;
                 // #9392: the upstream rejected a delta CONTINUE because the
@@ -4356,7 +4399,11 @@ async function handleRequest(
                           // create/replay fences stay skipped. The reset lives
                           // INSIDE the session lock so a concurrent turn cannot
                           // re-record a live wire tail between the reset and the
-                          // re-prepare (#9392 review).
+                          // re-prepare (#9392 review). Unlike the overflow hook,
+                          // NO isOverflowRefold marker is passed: this re-anchor
+                          // must respect the spent one-shot preflight gate — the
+                          // rejection here is a lost wire anchor, not a proven
+                          // context wall (#9392).
                           const next = await withSessionLock(session, () => {
                               resetResponsesWireTail(session);
                               return runPreparedPipeline!(false, undefined, true);

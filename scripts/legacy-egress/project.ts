@@ -4,7 +4,8 @@ import { createInitialState, type CompressionBlock, type CoreMessage, type Cover
 import { hasDshAnchor } from "../../src/agent/dsh-handoff.js";
 import { blockContentSnapshot, type BlockContent } from "../../src/session.js";
 import { buildEgressBlockSnapshots, diffBlockSet, extractKstateConstants, legacyArchiveId } from "../../src/storage/egress-block.js";
-import { assertEgressCitationInvariant, buildEgressViewRows, stampEgressOpCitations } from "../../src/storage/egress-record.js";
+import { assertEgressCitationInvariant, stampEgressOpCitations } from "../../src/storage/egress-record.js";
+import { buildEgressViewRows } from "../../src/storage/egress-view.js";
 import type { InsertOp } from "../../src/storage/egress-state.js";
 import { egressAppendFoldTurn } from "../../src/storage/egress-fold.js";
 import { serializeExtValue, type UnifiedStore } from "../../src/storage/store.js";
@@ -120,6 +121,8 @@ function importBlocks(store: UnifiedStore, sid: string, plan: IdentityPlan) {
         state.blocks.push(remapBlock(b, plan));
     }
     const snapshots = buildEgressBlockSnapshots({ state, blockContents });
+    // При чтении egress отсутствие результата сжатия в legacy представлено как null.
+    for (const snapshot of snapshots.values()) snapshot.compressResult ??= null;
     return { snapshots, active, reconstructed };
 }
 

@@ -74,11 +74,13 @@ test("DSH: цитаты контрольной точки не становят�
     };
     for (const protocol of Object.keys(formats) as (keyof typeof formats)[]) {
         const body = formats[protocol](tag);
-        const probe = () => probeIncrResend({ gate: { protocol, hasIdentity: true, pfOwned: false, responsesCompact: false }, gateOn: true, bodyText: JSON.stringify(body) });
+        const probe = () => probeIncrResend({ gate: { protocol, pfOwned: false, responsesCompact: false }, gateOn: true, bodyText: JSON.stringify(body) });
         assert.throws(probe, /ambiguous cut point/);
         assert.equal(dropInheritedAnchors(body, true, host), true, protocol);
         assert.deepEqual(body, formats[protocol](""));
-        assert.equal(probe(), null);
+        const fresh = probe()?.hit;
+        assert.equal(fresh?.bootstrap, true, protocol);
+        assert.equal(fresh?.anchorIndex, -1, protocol);
         assert.equal(dropInheritedAnchors(body, true, host), false);
     }
     assert.deepEqual(host, saved);
@@ -88,7 +90,7 @@ test("DSH: одна цитата в сводке не вызывает отка�
     const tag = '\x3cbili-anchor rid="45"\x3e\x3c/bili-anchor\x3e';
     const cp = { ...checkpoint, content: [text(`Цитата${tag}`)] };
     const input = [{ role: "user", content: cp.content[0].text! }];
-    const probe = () => probeIncrResend({ gate: { protocol: "responses", hasIdentity: true, pfOwned: false, responsesCompact: false },
+    const probe = () => probeIncrResend({ gate: { protocol: "responses", pfOwned: false, responsesCompact: false },
         gateOn: true, bodyText: JSON.stringify({ input }) });
     assert.throws(probe, /non-server-reply/);
     assert.equal(dropInheritedAnchors({ input }, true, [{ ...cp, content: [text(`Другой текст${tag}`)] }]), false);
@@ -105,7 +107,7 @@ test("DSH: отчёты субагентов без контрольной то�
     const host = [old, { role: "assistant", content: [text(tag(30))] }, ...reports, latest];
     const saved = structuredClone(host);
     const input = host.map(m => ({ role: m.role, content: m.content.map(c => ({ type: m.role === "assistant" ? "output_text" : "input_text", text: c.text })) }));
-    const probe = () => probeIncrResend({ gate: { protocol: "responses", hasIdentity: true, pfOwned: false, responsesCompact: false },
+    const probe = () => probeIncrResend({ gate: { protocol: "responses", pfOwned: false, responsesCompact: false },
         gateOn: true, bodyText: JSON.stringify({ input: input.slice(findLastAnchorIndex(input, "responses")) }) });
     assert.throws(probe, /anchor rid 23 sits on a non-server-reply/);
     assert.equal(dropInheritedAnchors({ input }, false, host), true);

@@ -702,6 +702,7 @@ function mainConversation(n: number): Array<{ role: string; content: string }> {
 }
 
 interface Rig {
+    ownedStore?: { dir: string; store: SessionStore };
     proxyPort: number;
     upstreamPort: number;
     proxy: http.Server;
@@ -752,7 +753,15 @@ async function startRig(opts?: { modelContextLimit?: number; compressModelContex
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(opts?.store ?? new SessionStore({ enabled: false }));
+    // У всех сценариев один SESSION: общий каталог возвращал предыдущий лимит из SQLite.
+    if (opts?.store) _setStoreForTest(opts.store);
+    else {
+        const dir = mkdtempSync(join(tmpdir(), "bili-side-rig-"));
+        const store = new SessionStore({ dir, enabled: true });
+        rig.ownedStore = { dir, store };
+        _setStoreForTest(store);
+    }
+    _resetPluginStateForTest();
     setRegistryForTest({});
     _resetSessionsForTest();
     const proxy = await startServer({
@@ -794,6 +803,10 @@ async function closeRig(rig: Rig): Promise<void> {
     rig.upstream.close();
     rig.upstream.closeIdleConnections?.();
     await once(rig.upstream, "close");
+    if (rig.ownedStore) {
+        rig.ownedStore.store.closeQuietly();
+        rmrf(rig.ownedStore.dir);
+    }
 }
 
 test("e2e: opencode v2 title-gen is classified by intent, not token budget (#1699)", async () => {
@@ -1356,6 +1369,8 @@ test("e2e: the overflow arm survives a restart round-trip; usage after reload re
         await closeRig(rig);
         store.cancelAll();
         store2?.cancelAll();
+        store.closeQuietly();
+        store2?.closeQuietly();
         rmrf(dir);
     }
 });
@@ -1375,7 +1390,7 @@ test("e2e: google-lane dsh side request resolves verbatim — no kernel state, n
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
     const proxy = await startServer({
@@ -1630,7 +1645,7 @@ test("#8206: side request on raw key with newer legacy fork lane skips adoption 
         upstream.close();
         await once(upstream, "close");
         store.closeQuietly();
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
         else process.env.BILI_STORAGE_UNIFIED = prevUnified;
         if (prevEgress === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;

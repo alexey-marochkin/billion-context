@@ -208,6 +208,10 @@ const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
     "x-zcode-",
 ];
 
+// DSH 0.4: точные имена dsh-deepseek-account и формат dsh-deepseek-llm-api-extensions.
+const DSH_ACCOUNT_HEADERS = new Set(["x-client-platform", "x-client-version", "x-dsh-auth-token"]);
+const DSH_HARNESS_HEADER = /^x-deepseek-harness-[0-9a-z]+(?:-[0-9a-z]+)*$/u;
+
 /**
  * Returns the request header names that are NOT on the allowlist, lowercased
  * and sorted. An empty array means the request header surface is on-protocol.
@@ -217,10 +221,12 @@ export function inspectProtocolHeaders(
     headers: Record<string, string | string[] | undefined>,
 ): string[] {
     const rejected: string[] = [];
+    const dsh = pluginAgentHeader(headers) === "dsh";
     for (const name of Object.keys(headers)) {
         const lower = name.toLowerCase();
         if (PROTOCOL_HEADER_ALLOWLIST.has(lower)) continue;
         if (PROTOCOL_HEADER_ALLOWLIST_PREFIXES.some((p) => lower.startsWith(p))) continue;
+        if (dsh && (DSH_ACCOUNT_HEADERS.has(lower) || DSH_HARNESS_HEADER.test(lower))) continue;
         rejected.push(lower);
     }
     return rejected.sort();

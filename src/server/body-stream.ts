@@ -38,7 +38,6 @@ import {
 import {
     probeFromScan,
     DiscardedBodyError,
-    INCR_MIN_BODY_BYTES,
     incrArrayKey,
     type IncrBodySource,
     type IncrGate,
@@ -48,7 +47,6 @@ import {
 } from "./egress-incremental.js";
 import type { WireProtocol } from "../util.js";
 import { BILI_PLUGIN_BYPASS_HEADER, BILI_PASSTHROUGH_HEADER } from "../util.js";
-import { clientConversationHeader } from "../session-id.js";
 import { isAuxiliarySidecarByHeaders } from "./side-request.js";
 import { BodyTooLargeError, isCountTokensRequest, headerValue } from "../server.js";
 import { BILI_HOP_HEADER } from "./context-window.js";
@@ -721,11 +719,14 @@ const V_BLOCKED = 3;
  * it are dropped (chunk granularity — a crossing chunk stays, so over-retention is
  * at most one chunk).
  *
- * Activation is gated: identity confirmed (conversation header or a completed
- * prompt_cache_key), the decoded size floor (the probe rejects anything smaller —
- * the decoded byte count is authoritative, a lying content-length cannot force
- * activation), no image latch. Until it activates NOTHING is
- * dropped, so every not-armed body keeps today's full-retention behavior.
+ * Activation is gated on ONE thing: an anchor emitted on a server-reply
+ * element (the slide's role gate) — #9633 retired the identity and decoded-size
+ * floors: a body with no server-reply anchor never slides (nothing dropped, full
+ * retention), and a body with one is guaranteed to arm or fail the probe loudly
+ * (the scanners are proven mirrors of the EOF parse), so discarded bytes are
+ * never needed by a full parse. The image latch still stops activation AND
+ * sliding entirely. Until it activates NOTHING is dropped, so every not-armed
+ * body keeps today's full-retention behavior.
  *
  * Anchor resolution mirrors resolveLastAnchor's accept/reject decisions EXACTLY
  * (same windows, same verdicts), but per candidate and incrementally: a
@@ -740,12 +741,9 @@ class DiscardController {
     private pinned: boolean[] = [];
     private discardedBytes = 0;
     private lastTarget = 0;
-    private decBytes = 0;
 
     private activated = false;
     private stopped = false;   // image latched: never activate, stop sliding
-    private identityKnown: boolean;
-    private pckKnown = false;
 
     private readonly candPos: number[] = [];
     private readonly verdicts: number[] = [];
@@ -762,8 +760,12 @@ class DiscardController {
     private readonly allowLeadingTooling: boolean; // responses: additional_tools / mcp_list_tools keep head open
     private readonly serverReplyRole: string; // mirror anchorElementIsServerReply
 
-    constructor(protocol: WireProtocol, identityHeaderKnown: boolean) {
+    constructor(protocol: WireProtocol) {
         this.arrayKey = incrArrayKey(protocol);
+        // responses: the `input[].type === "additional_tools"` preamble items sit
+        // at the head (before the conversation's first message) and carry the
+        // wire's tool declaration channel (#5527) — the egress lane decision
+        // reads them out of the probe, so they must survive the discard.
         this.pinLeading = protocol === "openai" || protocol === "responses";
         this.allowLeadingTooling = protocol === "responses";
         // Reviewer A B1 class 4 / fix (c): only slide onto elements the probe
@@ -771,7 +773,6 @@ class DiscardController {
         // (pasted transcripts, side-request context) must never trigger a
         // discard the probe will reject.
         this.serverReplyRole = protocol === "google" ? "model" : "assistant";
-        this.identityKnown = identityHeaderKnown;
     }
 
     get residentBytes(): number {
@@ -829,7 +830,6 @@ class DiscardController {
         this.chunks.push(chunk);
         this.starts.push(absStart);
         this.pinned.push(false);
-        this.decBytes = decBytes;
         this.lastMs = scanner.messageSpans;
 
         // Image latch: before activation => never activate; after => stop sliding
@@ -838,20 +838,12 @@ class DiscardController {
         if (imageProbe.hit) this.stopped = true;
 
         // Completed top-level fields: pin the ones the probe reads (every field
-        // but the conversation array — its bytes live in the element/run region),
-        // and track the identity (pck) signal.
+        // but the conversation array — its bytes live in the element/run region).
         for (const [key, span] of scanner.fieldSpans) {
             if (this.seenFields.has(key)) continue;
             this.seenFields.add(key);
             if (key === this.arrayKey) continue;
             this.pinSpan(span.start, span.end);
-            if (key === "prompt_cache_key") {
-                try {
-                    const raw = this.readRetained(span.start, span.end - span.start);
-                    const v: unknown = raw === null ? undefined : JSON.parse(raw.toString("utf8"));
-                    if (typeof v === "string" && v.trim().length > 0) this.pckKnown = true;
-                } catch { /* undecodable pck: identity stays unconfirmed (the probe rejects it too) */ }
-            }
         }
 
         // Anchor candidates: resolve every conclusively-decidable one (parallel
@@ -942,15 +934,13 @@ class DiscardController {
 
     private maybeActivate(): void {
         if (this.activated || this.stopped) return;
-        // Identity: conversation header (known pre-read) or a completed
-        // prompt_cache_key — #9114: google promotes pck to identity too
-        // (handle.ts preferPromptCacheKeyIdentity), so pck activates on EVERY
-        // wire, mirroring probeFromScan's rule exactly (MAJOR-2's sync invariant
-        // now holds for google as well). Size floor: the decoded byte count is
-        // authoritative — a body the probe would reject for size never activates
-        // (no 4xx where legacy would parse).
-        const identity = this.identityKnown || this.pckKnown;
-        if (!identity || this.decBytes < INCR_MIN_BODY_BYTES) return;
+        // #9633: the identity floor and the decoded-size floor are retired —
+        // activation is gated solely by the CALLER's slide (an anchor emitted
+        // on a server-reply element, role-gated above). A slide implies the
+        // scanner saw a real conversation array with a server-reply element,
+        // which the EOF parse's mirror guarantee extends to view !== null:
+        // the probe either arms or fails loudly, so discarded bytes are never
+        // needed by a full parse. The image latch (stopped) still blocks here.
         this.activated = true;
     }
 
@@ -962,9 +952,11 @@ class DiscardController {
     }
 
     /** openai: bodySystemText parses the LEADING system/developer run — pin it
-     *  before any element bytes can be dropped. Runs once per slide until the
-     *  run ends (first non-system element, or an unparseable one — the probe
-     *  rejects those bodies anyway, exactly as legacy does). */
+     *  before any element bytes can be dropped. responses: the leading
+     *  `additional_tools` declaration items ride the same run (#5527 × #9633 —
+     *  the egress lane decision reads them off the probe). Runs once per slide
+     *  until the run ends (first element of neither kind, or an unparseable one
+     *  — the probe rejects those bodies anyway, exactly as legacy does). */
     private pinLeadingRun(scanner: StreamSpanScanner): void {
         if (!this.pinLeading || this.runEnded) return;
         const ms = scanner.messageSpans;
@@ -1042,6 +1034,9 @@ class DiscardController {
                 );
             }
             if (o.type === "function_call_output" || o.type === "custom_tool_call_output") return true;
+            // #9470: responses reasoning item carries the #9036 wire anchor
+            // (no role). Mirror anchorElementIsServerReply's accept set exactly.
+            if (o.type === "reasoning") return true;
             return false;
         } catch {
             return false;
@@ -1211,9 +1206,9 @@ export function evaluateStreamCandidate(info: StreamCandidateInfo): boolean {
     // Every content-encoding streams now (issue #8966 direction 1): streamable
     // codings (identity/gzip/x-gzip/br) decompress+scan in one pass; non-streamable
     // ones (deflate/zstd/multi-coding) decompress whole into an off-heap Buffer.
-    // Size gate: only bodies that could reach the incremental probe's 1 MiB floor
-    // (or an unknown/chunked size, which we cannot rule out) are worth streaming.
-    if (info.contentLength !== undefined && info.contentLength < INCR_MIN_BODY_BYTES) return false;
+    // #9633: the size gate is retired — every streamable body reaches the probe
+    // (the probe no longer rejects bodies for size; slide gating keeps small
+    // unanchored bodies at full retention).
     return true;
 }
 
@@ -1278,7 +1273,7 @@ export async function streamReadBody(
     // advance. Non-streamable codings (deflate/zstd/multi-coding) hand over ONE
     // Buffer at the end — nothing to slide — and keep whole-body retention.
     const ctl = streamable
-        ? new DiscardController(protocol, (clientConversationHeader(req.headers) ?? "").trim().length > 0)
+        ? new DiscardController(protocol)
         : null;
 
     // Feed one decompressed chunk to the scanners + wire hash + artifact latch.
@@ -1478,4 +1473,3 @@ export function probeStreamedBody(
         imageProbeHit: scan.imageProbeHit,
     });
 }
-
