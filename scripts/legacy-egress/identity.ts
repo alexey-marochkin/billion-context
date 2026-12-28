@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { BLOCKED_REF, refToIndex } from "../../kernel/src/refs.js";
 
-export type RefIssue = "ambiguous" | "dead" | "missing" | "invalid";
+type RefIssue = "ambiguous" | "dead" | "missing" | "invalid";
 export type IdentityPlan = ReturnType<typeof planIdentity>;
 
 // rid нумерует строки только внутри отдельного архива. Старые mNNNNN разрешаются

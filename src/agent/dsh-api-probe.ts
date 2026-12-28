@@ -2,13 +2,13 @@
 // Публикует живой отчёт совместимости в globalThis.__DEVOS_API_HEALTH__ и позволяет мягко деградировать
 // при изменении второстепенных сервисов без обрушения запуска DSH.
 
-export interface ApiHandleCheck {
+interface ApiHandleCheck {
     id: string;
     kind: "critical" | "optional";
     ok: boolean;
 }
 
-export interface ApiPlaneReport {
+interface ApiPlaneReport {
     version?: string;
     ok: boolean;
     handles: ApiHandleCheck[];
@@ -20,7 +20,7 @@ export interface ApiPlaneReport {
 const DEVOS_API_HEALTH_KEY = "__DEVOS_API_HEALTH__";
 
 // Публикует результат самопроверки Host- или Client-половины плагина в глобальный реестр процесса/окна.
-export function publishBiliApiHealth(packageName: string, plane: "host" | "client", report: Omit<ApiPlaneReport, "checkedAt">): ApiPlaneReport {
+function publishBiliApiHealth(packageName: string, plane: "host" | "client", report: Omit<ApiPlaneReport, "checkedAt">): ApiPlaneReport {
     const g = globalThis as Record<string, unknown>;
     const store = (g[DEVOS_API_HEALTH_KEY] as Record<string, Record<string, unknown>> | undefined) ?? (g[DEVOS_API_HEALTH_KEY] = Object.create(null));
     const full: ApiPlaneReport = { ...report, checkedAt: Date.now() };

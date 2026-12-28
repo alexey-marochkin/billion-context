@@ -257,6 +257,7 @@ billion-context/
 │   │   ├── omp-native.ts         #   omp native bootstrap gate
 │   │   ├── dsh-native.ts         #   dsh native bootstrap gate (+ persona fingerprint, #1916), scoped summary stream and manual proxy /compact
 │   │   ├── dsh-handoff.ts        #   DevOS: destination budget, balanced DSH checkpoint, request retention, generation key and bounded overflow recovery
+│   │   ├── dsh-api-probe.ts      #   DevOS: проверка совместимости Host и Client API DSH при запуске
 │   │   ├── dsh-acp.ts            #   dsh /acp command panel
 │   │   ├── dsh-native-client.ts  #   Poll host live-origin route until armed (#1809)
 │   │   ├── client-build-note.ts  #   Soft note when the in-process client build is newer than tested (#4545)

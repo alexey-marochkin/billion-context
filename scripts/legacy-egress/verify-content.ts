@@ -7,7 +7,7 @@ const OPTIONAL = ["dead_refs", "checkpoints", "orphan_blocks", "state_fields", "
 type Table = (typeof REQUIRED)[number] | (typeof OPTIONAL)[number];
 type Row = Record<string, SQLOutputValue>;
 
-export interface ContentVerification {
+interface ContentVerification {
     rows: Partial<Record<Table, number>>;
     contentBytes: number;
     retiredMediaMarkers: number;

@@ -1730,7 +1730,7 @@ function relaxedConfig(config: Config): Config {
 // break before the soft zone is relaxed. Inflate the window so usage stays
 // below truncate.threshold; compressible ranges derive from the protected zone,
 // not usage, so this is safe.
-export function noEmergencyTruncate(config: Config): Config {
+function noEmergencyTruncate(config: Config): Config {
     return { ...config, modelContextLimit: config.modelContextLimit * 100 };
 }
 
