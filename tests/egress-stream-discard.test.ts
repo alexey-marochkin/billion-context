@@ -395,7 +395,7 @@ test("prompt_cache_key activation: no conversation header, pck field arms the di
 });
 
 test("refold on a discarded body: fresh assemble from ledger + retained window", async () => {
-    const { dir, store } = openStore();
+    const { dir, store, db } = openStore();
     try {
         const sid = "discard-refold-1";
         const rec = recordEgressTurnSafely(store, sid, {
@@ -451,6 +451,7 @@ test("refold on a discarded body: fresh assemble from ledger + retained window",
         assert.equal(viewFallback, undefined, "internalFallback keeps the full-parse skip (non-session payload, #8991)");
         streamed.dispose();
     } finally {
+        db.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
@@ -617,7 +618,7 @@ test("st === null + discarded body: tryAssembleIncrView throws DiscardedBodyErro
 });
 
 test("refold on a discarded body with a STALE anchor: fresh assemble throws IncrementalResendError (parity with first prepare)", async () => {
-    const { dir, store } = openStore();
+    const { dir, store, db } = openStore();
     try {
         const sid = "discard-stale-1";
         recordEgressTurnSafely(store, sid, {
@@ -644,6 +645,7 @@ test("refold on a discarded body with a STALE anchor: fresh assemble throws Incr
         );
         streamed.dispose();
     } finally {
+        db.close();
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });

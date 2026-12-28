@@ -80,7 +80,7 @@ test("Codex по подписке: инкрементальная обрезка
         ],
     };
     const hitRes = probeIncrResend({
-        gate: { protocol: "responses", hasIdentity: true, pfOwned: false, responsesCompact: false },
+        gate: { protocol: "responses", pfOwned: false, responsesCompact: false },
         bodyText: JSON.stringify(truncated),
         gateOn: true,
     });
@@ -108,7 +108,7 @@ test("Codex по подписке: инкрементальная обрезка
     // Снятие Persistent: старая инструкция исчезает, обновлённая преамбула сохраняется.
     const highTurn = { ...fullTurn, input: [toolsV2, { role: "developer", content: "system_sess" }, ...fullTurn.input.slice(3)] };
     const highProbe = probeIncrResend({
-        gate: { protocol: "responses", hasIdentity: true, pfOwned: false, responsesCompact: false },
+        gate: { protocol: "responses", pfOwned: false, responsesCompact: false },
         bodyText: JSON.stringify(attach.attach(highTurn, "sess-incr", () => undefined)),
         gateOn: true,
     });
@@ -117,7 +117,7 @@ test("Codex по подписке: инкрементальная обрезка
 
     // Негативная проверка: на anthropic элемент role:"system" в хвосте по-прежнему отклоняется как смещённый якорь.
     const badAnthropic = probeIncrResend({
-        gate: { protocol: "anthropic", hasIdentity: true, pfOwned: false, responsesCompact: false },
+        gate: { protocol: "anthropic", pfOwned: false, responsesCompact: false },
         bodyText: JSON.stringify({ model: "claude", messages: [{ role: "assistant", content: anchorText }, { role: "system", content: "misplaced" }] }),
         gateOn: true,
     });

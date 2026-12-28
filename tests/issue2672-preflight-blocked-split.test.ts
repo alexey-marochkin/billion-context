@@ -4,6 +4,8 @@ import { once } from "node:events";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
+// #9103: только вне журнала egress выполняется проверяемая здесь предварительная свёртка.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 // Fail fast on 4xx retries so the halving path exercises immediately.
 process.env.BILI_REPLAY_RETRY_MAX = "1";
 process.env.BILI_REPLAY_RETRY_BASE_MS = "0";

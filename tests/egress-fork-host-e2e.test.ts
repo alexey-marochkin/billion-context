@@ -64,10 +64,7 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 // suites simulate a pre-gate DB (full table set) while egressPlane=1;
 // the 7-table invariant lives in tests/eg-sweep-egress-identity.test.ts.
 // #9011: the x_bili_env envelope is retired (the server rejects it with 400).
-// The fork e2e ships the raw wire-native body — the host's whole branch as
-// `messages` — and the server-side egress plane records it into the flow /
-// block ledger; the [anchor+delta] incremental lane is pinned by the #8994
-// snapshot/fork turns below.
+// #9633: после первого запроса клиент возвращает ответ сервера и только новый хвост.
 process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 
 type Snap = { parentRevision: string; orderHash: string; orderedMessages: Array<{ rawId: string; ref: string | null; identityHash: string }>; orderedRids: number[]; timestamps: Record<string, number> };
@@ -120,7 +117,10 @@ async function harness(logs: string[]) {
 }
 
 const m = (role: "user" | "assistant", i: number) => ({ role, content: `message-${i} ${"x".repeat(32)}-${i}` });
-const HISTORY = [m("user", 1), m("assistant", 2), m("user", 3), m("assistant", 4), m("user", 5)];
+const FIRST_REPLY = { role: "assistant", content: "answer-1" };
+const HISTORY = [m("user", 1), m("assistant", 2), m("user", 3), FIRST_REPLY, m("user", 5)];
+// Для среза после третьего сообщения первый ответ должен попасть именно на rid 3.
+const CUT_HISTORY = [m("user", 1), m("assistant", 2), FIRST_REPLY, m("user", 4), m("user", 5)];
 
 /** #8841: the snapshot route renders each message with its kernel citation tag
  *  (`<acp …>mNNNNN</acp>` prefix). A behaviour assertion compares what the host
@@ -136,11 +136,8 @@ async function settle(store: SessionStore, sid: string): Promise<void> {
     assert.equal(await race(store.afterNextFlush(sid), 10_000), true, "second flush settled");
 }
 
-/** One conversation turn over the wire. `messages` is the WHOLE branch the host
- *  currently holds; the server-side egress plane records it (the retired
- *  x_bili_env envelope's base/append handshake is gone — #9011). `ids` is
- *  accepted for call-site compatibility but is not shipped on the wire. */
-async function turn(base: string, convId: string, messages: Array<Record<string, unknown>>, _ids?: string[]): Promise<void> {
+// Сохраняем весь ответ, в том числе якорь из reasoning_content, как при повторной отправке клиентом.
+async function turn(base: string, convId: string, messages: Array<Record<string, unknown>>) {
     const res = await fetch(base, {
         method: "POST",
         headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": convId },
@@ -148,6 +145,10 @@ async function turn(base: string, convId: string, messages: Array<Record<string,
     });
     const text = await res.text();
     assert.equal(res.status, 200, `turn ${convId}: ${res.status} ${text.slice(0, 300)}`);
+    const reply = (JSON.parse(text) as { choices: Array<{ message: { role: string; content: string; reasoning_content?: string } }> }).choices[0]!.message;
+    assert.equal(reply.role, "assistant");
+    assert.ok(reply.content.includes('dir="res"'), "the server stamped the model reply");
+    return reply;
 }
 
 async function snapshot(origin: string, convId: string): Promise<Snap> {
@@ -161,12 +162,12 @@ async function postFork(origin: string, body: Record<string, unknown>): Promise<
     return { status: res.status, body: (await res.json().catch(() => ({}))) as Record<string, unknown> };
 }
 
-async function seedParent(base: string, convId: string): Promise<void> {
+async function seedParent(base: string, convId: string) {
     // Two sequential turns → 5 cells. By the end of turn 1 the plane has armed
     // the session (egressAuthority latched) and the flow holds the bootstrap I
     // rows; turn 2 appends the next I batch.
-    await turn(base, convId, HISTORY.slice(0, 3));
-    await turn(base, convId, HISTORY.slice(0, 5));
+    const reply = await turn(base, convId, HISTORY.slice(0, 3));
+    return turn(base, convId, [reply, HISTORY[4]!]);
 }
 
 type FullSnap = Snap & { messages: Array<{ rawId: string; ref: string | null; role: string; text: string | null; toolName: string | null; toolCallId: string | null; contentType: string | null }> };
@@ -274,7 +275,8 @@ test("#7658 T2: mid-history fork — child inherits the fork-point prefix, serve
     const logs: string[] = [];
     const h = await harness(logs);
     try {
-        await seedParent(h.base, "p2");
+        const reply = await turn(h.base, "p2", CUT_HISTORY.slice(0, 2));
+        await turn(h.base, "p2", [reply, ...CUT_HISTORY.slice(3)]);
         await settle(h.store, "p2");
         const snap = await snapshot(h.origin, "p2");
         assert.equal(snap.orderedMessages.length, 5);
@@ -296,23 +298,22 @@ test("#7658 T2: mid-history fork — child inherits the fork-point prefix, serve
         // plus its new message, and the served view is exactly that: the parent
         // tail never enters the child, so it can never mis-pair with the child's
         // divergent first turn (the data-loss shape a whole-table copy caused).
-        const childMsgs = [...HISTORY.slice(0, 3), m("user", 6)];
-        await turn(h.base, "c2", childMsgs);
+        const childReply = await turn(h.base, "c2", [reply, m("user", 6)]);
         await settle(h.store, "c2");
         const childTexts = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts, [
-            ...HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content,
+            ...CUT_HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content,
         ], "the child serves the fork-point prefix plus its new message");
 
         // Parent isolation: the child's turns must not touch the parent.
         const parentTexts = (await snapshotFull(h.origin, "p2")).messages.map((msg) => bareText(msg.text));
-        assert.deepEqual(parentTexts, HISTORY.map((msg) => msg.content), "the parent's conversation is untouched by the child's turns");
+        assert.deepEqual(parentTexts, CUT_HISTORY.map((msg) => msg.content), "the parent's conversation is untouched by the child's turns");
 
         // Second turn: the child is served from its own flow and grows by one cell.
-        await turn(h.base, "c2", [...childMsgs, m("assistant", 7)]);
+        await turn(h.base, "c2", [childReply]);
         const childTexts2 = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts2, [
-            ...HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content, m("assistant", 7).content,
+            ...CUT_HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content, "answer-3",
         ], "the child's second turn adds one cell");
     } finally {
         await h.close(h.store);
@@ -562,7 +563,7 @@ test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half)
     const logs: string[] = [];
     const h = await harness(logs);
     try {
-        await seedParent(h.base, "p6");
+        const reply = await seedParent(h.base, "p6");
         await settle(h.store, "p6");
         const ustore = h.store.egressOpLogStore()!;
         const parentView = ustore.egressStateView("p6");
@@ -593,13 +594,10 @@ test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half)
             assert.equal(row.fork_egress_watermark, ustore.egressStateMaxSeq("p6"));
         }
 
-        // The child's first model call: the prefix cells are the CANONICAL
-        // (stamped) bytes — flow is the content authority, so that is exactly
-        // what the host holds after an adopted fork — plus the fresh tail.
+        // Полная копия журнала включает последний ответ родителя, ещё не вошедший в снимок.
         const before = ustore.egressStateMaxSeq("c6");
         const inheritedMax = Math.max(...ustore.egressStateView("c6").map((r) => r.rid ?? 0));
-        const childMsgs = [...snap.messages.map((row) => ({ role: row.role, content: row.text ?? "" })), m("user", 6)];
-        await turn(h.base, "c6", childMsgs, [...snap.orderedMessages.map((o) => o.rawId), "c6-new-0"]);
+        await turn(h.base, "c6", [reply, m("user", 6)]);
         await settle(h.store, "c6");
         const v2 = ustore.egressStateView("c6");
         // Renumber (2026-11-25): the new cell's number is one above the
@@ -673,7 +671,7 @@ test("#7658 T9: the egress BLOCK LEDGER is written on the egress record path (th
     const T9_SUMMARY = "T9 pin: a fully armed egress-on fold. " + "q".repeat(64);
     const h = await harness(logs);
     try {
-        await seedParent(h.base, "p9");
+        const reply = await seedParent(h.base, "p9");
         await settle(h.store, "p9");
         assert.equal(peekSession("p9")!.metadata.egressAuthority, true, "armed precondition");
         const snap0 = await snapshotFull(h.origin, "p9");
@@ -688,8 +686,7 @@ test("#7658 T9: the egress BLOCK LEDGER is written on the egress record path (th
         // path (the kernel deactivates b1 afterwards — its covered cells left
         // the host history without a live carrier; kernel consumer logic,
         // unrelated to egress; the block row stays in state.blocks).
-        const msgs = [HISTORY[0]!, { role: "assistant" as const, content: T9_SUMMARY }, HISTORY[4]!, m("user", 6)];
-        await turn(h.base, "p9", msgs, ["p9-id-0", "p9-fold-0", "p9-id-4", "p9-new-0"]);
+        await turn(h.base, "p9", [reply, m("user", 6)]);
         await settle(h.store, "p9");
         assert.equal(peekSession("p9")!.state.blocks.length, blocksAtFold.length, "the kernel block row survives its deactivation");
         // THE LEDGER IS WRITTEN: one I row in the flow, one state replica.
@@ -1093,14 +1090,14 @@ test("#9355 time-anchor: fork with only time (no rid) resolves to op_seq <= time
     const h = await harness(logs);
     try {
         // Seed a parent with two turns at different times
-        await turn(h.base, "parent", HISTORY.slice(0, 3));
+        const reply = await turn(h.base, "parent", CUT_HISTORY.slice(0, 2));
         await settle(h.store, "parent");
 
-        // Wait a bit to ensure time advances
-        await new Promise(resolve => setTimeout(resolve, 100));
+        // Верхняя граница включительна: второй запрос должен начаться строго позже неё.
         const midTime = Date.now();
+        await new Promise(resolve => setTimeout(resolve, 100));
 
-        await turn(h.base, "parent", HISTORY.slice(0, 5));
+        await turn(h.base, "parent", [reply, ...CUT_HISTORY.slice(3)]);
         await settle(h.store, "parent");
 
         // Fork with time-only anchor (no rid) - should fork at midTime
@@ -1118,7 +1115,7 @@ test("#9355 time-anchor: fork with only time (no rid) resolves to op_seq <= time
         const childSnap = await snapshotFull(h.origin, "child-time");
         assert.deepEqual(
             childSnap.messages.map(m => bareText(m.text)),
-            HISTORY.slice(0, 3).map(m => m.content),
+            CUT_HISTORY.slice(0, 3).map(m => m.content),
             "child must serve only the prefix at midTime (first turn), not the full history"
         );
     } finally {
