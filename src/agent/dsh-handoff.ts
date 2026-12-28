@@ -66,11 +66,11 @@ export function hasFreshAnchor(session: ReplaySurface | undefined, key: string):
     return false;
 }
 
-type UserText = { record: Record<string, unknown>; key: string; value: string };
+type UserText = { record: Record<string, unknown>; key: string; value: string; parts?: unknown[] };
 
 // В запросе провайдера нет source. Сверяем все пользовательские блоки с якорями в порядке DSH, включая
 // обычные цитаты. При неполном совпадении не угадываем, какой из одинаковых блоков служебный.
-function stripCheckpointAnchors(messages: unknown, fields: UserText[]): boolean {
+function stripQuotedAnchors(messages: unknown, fields: UserText[]): boolean {
     if (!fields.length || !Array.isArray(messages)) return false;
     const quotes: UserText[] = [];
     let index = 0;
@@ -92,11 +92,16 @@ function stripCheckpointAnchors(messages: unknown, fields: UserText[]): boolean 
         for (const value of joined ? [field.value] : tagged) {
             const current = fields[index++];
             if (current?.value !== value) return false;
-            if (msg.source?.kind === "compact-checkpoint") quotes.push(current);
+            if (msg.source?.kind === "compact-checkpoint" || msg.source?.kind === "subagent-settled") quotes.push(current);
         }
     }
     if (index !== fields.length) return false;
-    for (const { record, key, value } of quotes) record[key] = value.replace(anchor, "");
+    for (const { record, key, value, parts } of quotes) {
+        const cleaned = value.replace(anchor, "");
+        // DSH копирует якорь дочернего ответа отдельным блоком между текстами отчёта.
+        if (!cleaned && parts && parts.length > 1) parts.splice(parts.indexOf(record), 1);
+        else record[key] = cleaned;
+    }
     return quotes.length > 0;
 }
 
@@ -106,9 +111,9 @@ export function dropInheritedAnchors(payload: Record<string, unknown>, inherited
     if (!Array.isArray(conversation)) return false;
     let changed = false;
     const fields: UserText[] = [];
-    const capture = (record: Record<string, unknown>, key: string) => {
+    const capture = (record: Record<string, unknown>, key: string, parts?: unknown[]) => {
         const value = record[key];
-        if (typeof value === "string" && hasDshAnchor(value, false)) fields.push({ record, key, value });
+        if (typeof value === "string" && hasDshAnchor(value, false)) fields.push({ record, key, value, parts });
     };
     const strip = (record: Record<string, unknown>, key: string, tool = true) => {
         const value = record[key];
@@ -135,7 +140,7 @@ export function dropInheritedAnchors(payload: Record<string, unknown>, inherited
         if (!Array.isArray(parts)) continue;
         for (const part of parts) {
             if (!part || typeof part !== "object") continue;
-            if (user && !part.thought && !part.thoughtSignature && [undefined, "text", "input_text"].includes(part.type)) capture(part, "text");
+            if (user && !part.thought && !part.thoughtSignature && [undefined, "text", "input_text"].includes(part.type)) capture(part, "text", parts);
             if (reply && !part.thought && [undefined, "text", "output_text", "input_text"].includes(part.type)) strip(part, "text", msg.role === "tool");
             if (part.type === "tool_result") {
                 strip(part, "content");
@@ -147,7 +152,7 @@ export function dropInheritedAnchors(payload: Record<string, unknown>, inherited
             }
         }
     }
-    return stripCheckpointAnchors(messages, fields) || changed;
+    return stripQuotedAnchors(messages, fields) || changed;
 }
 
 // Для небольших моделей нельзя вычитать фиксированный запас в 65536 из окна того же размера.
@@ -231,7 +236,9 @@ function collect(messages: readonly HistoryMessage[]) {
                     if (typeof value === "string") history.push(`Earlier summary: ${value}`);
                 } catch { /* Не переносим повреждённые аргументы инструмента в резюме. */ }
             }
-        } else if (m.source?.kind === "agent-message" || m.source?.kind === "subagent-settled") history.push(`Agent: ${text}`);
+        } else if (m.source?.kind === "agent-message" || m.source?.kind === "subagent-settled") {
+            history.push(`Agent: ${m.source.kind === "subagent-settled" ? text.replace(anchor, "") : text}`);
+        }
     }
     return { requests, history };
 }
