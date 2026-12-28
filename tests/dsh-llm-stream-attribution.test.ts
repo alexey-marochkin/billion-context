@@ -194,9 +194,12 @@ for (const compacted of [false, true]) test(`DSH Codex WS receives scoped plugin
             const quote = 'Цитата\x3cbili-anchor rid="2544"\x3e\x3c/bili-anchor\x3e и продолжение';
             const cp = { role: "user", source: { kind: "compact-checkpoint", compactionId: "ws2" },
                 content: [{ type: "text", text: "Резюме" }, { type: "text", text: quote }] };
+            const report = { role: "user", source: { kind: "subagent-settled" },
+                content: [{ type: "text", text: "Отчёт" }, { type: "text", text: '\x3cbili-anchor rid="34"\x3e\x3c/bili-anchor\x3e' }] };
             for (let turn = 0; turn < 2; turn++) {
                 const prompt = { role: "user", content: `test turn ${turn}` };
-                const messages = compacted ? [cp, prompt] : [prompt];
+                const notices = compacted ? [cp, report] : [report];
+                const messages = [...notices, prompt];
                 const iterator = runWaterfall(handle.events, { sessionId: "ws-scoped-session", messages }, async function* () {
                     if (socket === undefined) {
                         socket = new Ctor("wss://chatgpt.com/backend-api/codex/responses", { headers: { "session-id": "provider-session" } });
@@ -209,7 +212,7 @@ for (const compacted of [false, true]) test(`DSH Codex WS receives scoped plugin
                         socket!.addEventListener("message", () => resolve(), { once: true });
                         socket!.addEventListener("error", reject, { once: true });
                     });
-                    const input = compacted ? [{ role: "user", content: cp.content.map(({ text }) => ({ type: "input_text", text })) }, prompt] : [prompt];
+                    const input = [...notices.map(m => ({ role: "user", content: m.content.map(({ text }) => ({ type: "input_text", text })) })), prompt];
                     socket.send(JSON.stringify({ type: "response.create", model: "test-model", input }));
                     await ack;
                     yield turn;
@@ -222,6 +225,8 @@ for (const compacted of [false, true]) test(`DSH Codex WS receives scoped plugin
             assert.equal(upgrades[0].headers["x-bili-plugin-conversation"], compacted ? "ws-scoped-session:dsh-cp:ws2" : "ws-scoped-session");
             assert.equal(upgrades[0].headers["session-id"], "provider-session");
             assert.equal(frames.length, 2);
+            for (const frame of frames) assert.deepEqual(JSON.parse(frame).input.at(-2).content, [{ type: "input_text", text: "Отчёт" }]);
+            assert.equal(report.content.length, 2);
             if (compacted) {
                 for (const frame of frames) assert.equal(JSON.parse(frame).input[0].content[1].text, "Цитата и продолжение");
                 assert.equal(cp.content[1].text, quote);

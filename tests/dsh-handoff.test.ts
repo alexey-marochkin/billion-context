@@ -98,6 +98,36 @@ test("DSH: одна цитата в сводке не вызывает отка�
     assert.equal(probe()?.hit.anchorRid, 45);
 });
 
+test("DSH: отчёты субагентов без контрольной точки не подменяют якорь родителя", async () => {
+    const tag = (rid: number) => `\x3cbili-anchor rid="${rid}"\x3e\x3c/bili-anchor\x3e`;
+    const reports = [21, 22, 23].map(rid => ({ role: "user", source: { kind: "subagent-settled" },
+        content: [text("Отчёт"), text(`Результат ${rid}`), text(tag(rid)), text("Конец")] }));
+    const host = [old, { role: "assistant", content: [text(tag(30))] }, ...reports, latest];
+    const saved = structuredClone(host);
+    const input = host.map(m => ({ role: m.role, content: m.content.map(c => ({ type: m.role === "assistant" ? "output_text" : "input_text", text: c.text })) }));
+    const probe = () => probeIncrResend({ gate: { protocol: "responses", hasIdentity: true, pfOwned: false, responsesCompact: false },
+        gateOn: true, bodyText: JSON.stringify({ input: input.slice(findLastAnchorIndex(input, "responses")) }) });
+    assert.throws(probe, /anchor rid 23 sits on a non-server-reply/);
+    assert.equal(dropInheritedAnchors({ input }, false, host), true);
+    assert.equal(probe()?.hit.anchorRid, 30);
+    assert.deepEqual(input.slice(2, 5).map(m => m.content.map(c => c.text)), [21, 22, 23].map(rid => ["Отчёт", `Результат ${rid}`, "Конец"]));
+    assert.equal(dropInheritedAnchors({ input }, false, host), false);
+    const summary = await handoffSummary(reports, 134000, 40000, async () => assert.fail());
+    assert.ok(summary.includes("Результат 23") && !summary.includes("bili-anchor"));
+    assert.deepEqual(host, saved);
+});
+
+test("DSH: одинаковый текст человека и отчёта различается только по источнику, неполное совпадение не меняем", () => {
+    const tag = '\x3cbili-anchor rid="12"\x3e\x3c/bili-anchor\x3e';
+    const quote = `Результат${tag}`;
+    const report = { ...user(quote), source: { kind: "subagent-settled" } };
+    const messages = [user(quote), report].map(() => ({ role: "user", content: quote }));
+    assert.equal(dropInheritedAnchors({ messages }, false, [report]), false);
+    assert.equal(dropInheritedAnchors({ messages }, false, [user(quote), user(quote)]), false);
+    assert.equal(dropInheritedAnchors({ messages }, false, [user(quote), report]), true);
+    assert.deepEqual(messages.map(m => m.content), [quote, "Результат"]);
+});
+
 test("DSH: одинаковые цитаты в запросе и сводке различаются по источнику, свежий ответ остаётся границей", () => {
     const tag = '\x3cbili-anchor rid="7"\x3e\x3c/bili-anchor\x3e';
     const quote = `Ответ${tag}`;
