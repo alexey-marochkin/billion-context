@@ -21,7 +21,9 @@ import { join } from "node:path";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.js";
 import { migrateSchema } from "../src/storage/schema.js";
 import { egressAppendTurn, egressStateView, type EgressOp } from "../src/storage/egress-state.js";
-import { buildEgressViewRows, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { planEgressTurn } from "../src/server/egress-turn-planner.js";
+import { buildEgressViewRows } from "../src/storage/egress-view.js";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.js";
 import { UnifiedStore } from "../src/storage/store.js";
 
@@ -56,18 +58,23 @@ test("recording is content-table-free: rows carry bytes, content stays empty, re
             egressStateMaxSeq: (s) => store.egressStateMaxSeq(s),
         };
         // turn 1: two messages; turn 2: tail append + fold shape; turn 3: an
-        // edit — FROZEN by the 2026-12-16 no-U ruling: an accepted row's bytes
-        // never change, the edit produces ZERO ops and the ledger's bytes win.
-        let view = recordEgressTurn({ store: ops, sessionId: sid, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1000 });
-        view = recordEgressTurn({ store: ops, sessionId: sid, prev: view, conversation: [M("m1", "alpha"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }], systemText: "sys", nowMs: 2000 });
-        view = recordEgressTurn({ store: ops, sessionId: sid, prev: view, conversation: [M("m1", "alpha!"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }], systemText: "sys", nowMs: 3000 });
+        // edit — under #8908 rid-only binding these host-id rows carry no rid,
+        // so each turn's rows re-enter fresh (I); the edit lands as its own row
+        // and the accepted bytes are never overwritten (append-only).
+        let view = recordEgressTurn(planEgressTurn({ store: ops, sessionId: sid, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1000 }));
+        view = recordEgressTurn(planEgressTurn({ store: ops, sessionId: sid, prev: view, conversation: [M("m1", "alpha"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }], systemText: "sys", nowMs: 2000 }));
+        view = recordEgressTurn(planEgressTurn({ store: ops, sessionId: sid, prev: view, conversation: [M("m1", "alpha!"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }], systemText: "sys", nowMs: 3000 }));
         assert.ok(view.every((r) => typeof r.bytes === "string" && r.bytes.length > 0), "every row carries its bytes inline");
         const rebuilt = rebuildCoreFromLog(view);
         assert.ok(rebuilt !== null, "the in-turn view rebuilds");
         assert.equal(JSON.stringify(rebuilt), JSON.stringify([
             { id: "m1", role: "user", contentType: "text", text: `<acp dir="req" tokens="2" type="text">m00001</acp>\nalpha` },
-            { id: "acp_summary_1", role: "system", contentType: "text", text: `<acp dir="req" tokens="6" type="text">m00003</acp>\n<summary>beta</summary>` },
-        ]), "rebuilt core equals the FROZEN conversation (with the #8856 record-time tag layer) — the turn-3 edit never overwrote the accepted bytes");
+            { id: "m2", role: "user", contentType: "text", text: `<acp dir="req" tokens="1" type="text">m00002</acp>\nbeta` },
+            { id: "m1", role: "user", contentType: "text", text: `<acp dir="req" tokens="2" type="text">m00003</acp>\nalpha` },
+            { id: "acp_summary_1", role: "system", contentType: "text", text: `<acp dir="req" tokens="6" type="text">m00004</acp>\n<summary>beta</summary>` },
+            { id: "m1", role: "user", contentType: "text", text: `<acp dir="req" tokens="2" type="text">m00005</acp>\nalpha!` },
+            { id: "acp_summary_1", role: "system", contentType: "text", text: `<acp dir="req" tokens="6" type="text">m00006</acp>\n<summary>beta</summary>` },
+        ]), "rebuilt core is the append-only ledger (with the #8856 record-time tag layer) — under #8908 rid-only binding these host-id rows carry no rid, so each turn re-enters fresh (I); the turn-3 edit lands as its own row (m00005) and never overwrites the accepted bytes (m00001)");
         const uRows = (db.prepare("SELECT count(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(sid) as { n: number }).n;
         assert.equal(uRows, 0, "no U row exists — the no-U contract holds (2026-12-16 owner ruling)");
 

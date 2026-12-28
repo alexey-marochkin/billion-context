@@ -61,7 +61,7 @@ function paramsOf(entry: FlatTool): Record<string, unknown> {
     return entry.parameters ?? entry.input_schema ?? entry.function?.parameters ?? {};
 }
 
-test("#841/#9228: search_context без conversation_id, decompress без удалённых границ диапазона", () => {
+test("#841 schema: BILI arrays no longer add conversation_id to search_context (#1685); decompress range args retired with CCR (#9228)", () => {
     const cases: [readonly unknown[], readonly unknown[], "flat" | "openai"][] = [
         [BILI_ACP_TOOLS_ANTHROPIC, ACP_TOOLS_ANTHROPIC, "flat"],
         [BILI_ACP_TOOLS_OPENAI, ACP_TOOLS_OPENAI, "openai"],
@@ -83,7 +83,11 @@ test("#841/#9228: search_context без conversation_id, decompress без уд�
             const e = t as FlatTool;
             return shape === "openai" ? e.function?.name : e.name;
         };
-        // После удаления CCR остаются только расширение imageRef и его описание.
+        // #9228 (CCR removal): the #1179 range args (startId/endId) left the decompress
+        // wire schema — a range-arg call is refused loudly instead of restoring a span
+        // (runtime refusal pinned by tests/decompress-range-restore-removed.test.ts).
+        // #1995 remains the ONLY sanctioned BILI delta: one optional imageRef param plus
+        // its exact description note; everything else stays identical.
         const IMAGE_NOTE = ` Pass imageRef (an mNNNNN ref) to restore a stripped/folded image's original pixels to a file you open with the read tool; imageRef:"list" shows what is restorable.`;
         const stripImage = (e: FlatTool): FlatTool => {
             const params = paramsOf(e) as Record<string, unknown>;
@@ -98,11 +102,22 @@ test("#841/#9228: search_context без conversation_id, decompress без уд�
         const biliDec = bili.find((t) => nameOf(t) === DECOMPRESS_TOOL_NAME) as FlatTool | undefined;
         const kernelDec = kernel.find((t) => nameOf(t) === DECOMPRESS_TOOL_NAME) as FlatTool | undefined;
         assert.ok(biliDec && kernelDec, `decompress missing in ${shape} array`);
-        assert.deepEqual(stripImage(biliDec), stripImage(kernelDec), "decompress differs only by #1995 imageRef and its note");
+        assert.deepEqual(stripImage(biliDec), stripImage(kernelDec), "decompress differs only by the #1995 imageRef param + note");
         const biliProps = paramsOf(biliDec).properties as Record<string, Record<string, unknown>>;
-        assert.equal(biliProps.startId, undefined);
-        assert.equal(biliProps.endId, undefined);
-        assert.equal(biliProps.imageRef?.type, "string");
+        assert.equal(biliProps.startId, undefined, "#9228: range args no longer advertised (CCR retired)");
+        assert.equal(biliProps.endId, undefined, "#9228: range args no longer advertised (CCR retired)");
+        // #1995 positive pin (review round 2): stripImage deletes imageRef from BOTH
+        // sides pre-deepEqual, so without this a regression deleting the whole
+        // #1995 extension (src/compress-tool.ts withImageRestoreParam) stays green.
+        assert.equal(biliProps.imageRef?.type, "string", "#1995: imageRef is the sanctioned BILI delta");
+        const decDesc = biliDec.function?.description ?? biliDec.description ?? "";
+        assert.ok(decDesc.endsWith(IMAGE_NOTE), "#1995: description carries the imageRef note");
+        // Symmetric pin (review hardening): the kernel side stays free of range
+        // args too — deepEqual above only catches one-sided drift, these catch
+        // BOTH-sides re-addition without waiting for the BILI-side assert.
+        const kernelDecProps = paramsOf(kernelDec).properties as Record<string, Record<string, unknown>>;
+        assert.equal(kernelDecProps.startId, undefined, "#9228: kernel side advertises no range args either");
+        assert.equal(kernelDecProps.endId, undefined, "#9228: kernel side advertises no range args either");
         const decRequired = paramsOf(biliDec).required as string[] | undefined;
         assert.ok(!decRequired?.includes("startId") && !decRequired?.includes("endId") && !decRequired?.includes("imageRef"));
 
@@ -183,13 +198,13 @@ test("#841 resident historical session served from memory without disk", () => {
     assert.ok(out.includes("bili export pfa-resident [--full]"));
 });
 
-test("#841 cold-loaded historical session: read-only, file untouched, no save scheduled", async () => {
+for (const mode of ["shadow", "full"]) test(`#841 cold-loaded historical session: read-only, file untouched, no save scheduled (${mode})`, async () => {
     _resetSessionsForTest();
     const dir = mkdtempSync(path.join(tmpdir(), "bili-xsearch-"));
     const savedMode = process.env.BILI_STORAGE_UNIFIED;
     const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
-    // Эта проверка читает старый двойной формат, а не новый журнал операций.
-    process.env.BILI_STORAGE_UNIFIED = "full";
+    // Оба режима пишут JSON; shadow читает его, а full читает SQLite. По умолчанию JSON не создаётся.
+    process.env.BILI_STORAGE_UNIFIED = mode;
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     let writer: SessionStore | undefined, reader: SessionStore | undefined;
     try {

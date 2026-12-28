@@ -22,16 +22,6 @@ import { applyMessageFilters, listMessageFilters } from "./filter/index.js";
 import { activeBlockSpans } from "./block-map.js";
 import { createRenderRefsNode } from "./render-refs.js";
 import type { RenderStrategy } from "./render-refs.js";
-import {
-  collectFailedCompressCallIds,
-  collectLatestProtected,
-  collectProtectedToolCallIds,
-  hasUnrecoverableMediaPayload,
-  isMessageLatestProtected,
-  isMessageProtected,
-  isMessageProtectedWithPairing,
-  type ProtectedSetSnapshot,
-} from "./protected.js";
 import { isToolMessage } from "./message-kind.js";
 import {
   projectUnit,
@@ -192,13 +182,17 @@ export interface FoldDeltaInput {
   config: Config;
   tokenCount: number;
   /** Render strategy for the internal pass; defaults to "none" — the fold
-   *  booking never re-renders acp tags (tags are ingress stamps). */
+   *  booking never re-renders acp tags (tags are ingress stamps). #9621:
+   *  the fold delta never renders regardless; kept for input-shape
+   *  compatibility and ignored. */
   renderTags?: RenderStrategy;
 }
 export interface FoldDeltaResult {
   /** Post-fold state — the same mutation surface the old re-render
-   *  committed (viewLatches, lastPassIds, nudge stamps, survival
-   *  advance, ...). */
+   *  committed (viewLatches, lastPassIds, survival advance, ...). #9621:
+   *  the advisory nudge stamps are NOT recomputed by the fold (the nudge
+   *  scan is skipped); they ride through from the input state and the next
+   *  real turn recomputes them. */
   state: CompressionState;
   /** Input ids that disappeared from the output view (folded, hidden or
    *  retired), in input order. */
@@ -220,19 +214,13 @@ export interface FoldDeltaResult {
  * caller has no ledger to seed from and must use `processTurn`. The host gate
  * (prepare-openai) only takes this path on an armed+swapped egress turn.
  */
-export interface ProcessTurnIncrementalInput extends ProcessTurnInput {
+export type ProcessTurnIncrementalInput = ProcessTurnInput & {
   /** The FULL authoritative view (ledger seed + tail) that the decision
    *  nodes (recommend) judge foldability on. Required — without it a
    *  tail-only pass advertises nothing (the tail alone is never
    *  foldable) and the nudge's recommendation is empty forever. */
   ledgerView: CoreMessage[];
-  /** #9160 stage-1: the protection sets assign-refs needs over the SEED
-   *  (a tail-only input carries none of it). The host computes it on its
-   *  ledger traversal (computeProtectedSetSnapshot) and never persists it.
-   *  Omit → assign-refs scans the input (only correct when `messages`
-   *  carries the full history). */
-  protectedSnapshot?: ProtectedSetSnapshot;
-}
+};
 
 export interface ApplyCompressionInput {
   ranges: {
@@ -247,6 +235,21 @@ export interface ApplyCompressionInput {
   state: CompressionState;
   config: Config;
   protectedMessageIds?: Set<string>;
+  /** #9635: fold-declaration driver. When set, applyCompression computes the
+   *  fold delta (deletedIds/inserted/updated/reasoningBlankRefs) over `view`
+   *  with `config` and exposes it on the result's `fold` field — the host's
+   *  fold booking consumes the declaration instead of re-running the fold
+   *  pipeline itself. `view` MUST be the ledger view the booking books against
+   *  (the egress fold source), so every declared id resolves to a ledger row.
+   *  Block creation is unaffected — it always runs over `messages`.
+   *
+   *  `finalize` (optional) is a host callback run on the built state right
+   *  BEFORE the declaration is computed. Host-side post-apply mutations that the
+   *  booking must NOT revert (e.g. the #2748 image-note footer, the #2627
+   *  turn-sep coverage scrub) belong here: the booking commits the declaration's
+   *  state snapshot, so anything applied only after applyCompression returns
+   *  would be silently overwritten by a pre-mutation snapshot. */
+  fold?: { view: CoreMessage[]; config: Config; finalize?: (state: CompressionState) => void };
 }
 
 /**
@@ -1104,6 +1107,26 @@ export function createCore(ports: Ports = {}): CompressionCore {
       state.viewLatches = undefined;
     }
 
+    // #9635: expose the fold declaration. Computed over the ledger view
+    // (input.fold.view) with the fold config, AFTER every state mutation of
+    // this call has landed — so the declaration describes the committed fold.
+    // computeFoldDelta deep-clones the state (syncBlocks), so the returned
+    // `state` (block-creating) is not mutated. tokenCount is unused by the
+    // fold pipeline's nodes (reconcile/syncBlocks/prune/preTransformSnapshot/
+    // reasoningBlank/hideCompressCalls/viewLatch) — 0 is exact; no host input
+    // needed. Only when a fold was actually committed (blocksCreated > 0).
+    let fold: FoldDeltaResult | undefined;
+    if (input.fold && blocksCreated > 0) {
+      // #9635 review (kernel agent, CRITICAL): run the host finalize hook on the
+      // built state BEFORE the declaration is computed, so host-side mutations
+      // the booking must keep (#2748 image footer, #2627 turn-sep scrub) are
+      // baked into BOTH the declared carriers and the declaration's state
+      // snapshot. The booking commits that snapshot; a mutation applied only
+      // after applyCompression returns would be reverted by it.
+      input.fold.finalize?.(state);
+      fold = computeFoldDelta({ messages: input.fold.view, state, config: input.fold.config, tokenCount: 0 });
+    }
+
     return {
       state,
       result: {
@@ -1118,6 +1141,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
         // success-shaped receipt instead of "FAILED: no blocks created".
         ...(blocksCreated === 0 && errors.length === 0 ? { noop: true } : {}),
       },
+      ...(fold ? { fold } : {}),
     };
   }
 
@@ -1192,8 +1216,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
   // reprocess (the #9136 seed-echo family: every full reprocess of the seed
   // is a chance to drift the ledger's rows). Transform nodes run on the
   // tail; the decision nodes (recommend) judge on ctx.ledgerView (the full
-  // view); assign-refs reads ctx.protectedSnapshot for the seed's
-  // protection sets; the global modules (prune / pre-transform-snapshot /
+  // view); the global modules (prune / pre-transform-snapshot /
   // absorb-hide / absorb-prompt) are omitted — between folds they have no
   // work under the ledger.
   function processTurnIncremental(
@@ -1211,7 +1234,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       tokenCountSource: input.tokenCountSource,
       countTokens,
       ledgerView: input.ledgerView,
-      protectedSnapshot: input.protectedSnapshot,
     };
     const initial: NodeIO = {
       messages: input.messages,
@@ -1279,26 +1301,82 @@ export function createCore(ports: Ports = {}): CompressionCore {
     };
   }
 
-  /** #9232: the fold booking runs the FULL all-phase pipeline (the exact
-   *  node list the old re-render ran — processTurn with renderTags "none")
-   *  and then diffs its output against its input IN ID SPACE. The delta IS
-   *  the product: deleted ids become retire ops, insertions/survivors
-   *  become I/U ops. The full view is never produced — that is the
-   *  structural fix for #9232: the armed full-duplicate assertion inspects
-   *  a full VIEW, and a fold that re-renders one can never satisfy it, so
-   *  the fold stops producing views and the host lands the declared delta
-   *  through the gated append chain instead (the assertion itself is
-   *  untouched — it keeps guarding every view-producing path). */
+  /** #9232: the fold booking diffs the pipeline output against its input IN
+   *  ID SPACE. The delta IS the product: deleted ids become retire ops,
+   *  insertions/survivors become I/U ops. The full view is never produced —
+   *  that is the structural fix for #9232: the armed full-duplicate assertion
+   *  inspects a full VIEW, and a fold that re-renders one can never satisfy
+   *  it, so the fold stops producing views and the host lands the declared
+   *  delta through the gated append chain instead (the assertion itself is
+   *  untouched — it keeps guarding every view-producing path).
+   *  #9621: compress produces the delta DIRECTLY — this runs the fold itself
+   *  (prune: covered rows out, carriers in at their anchors) plus the fold's
+   *  own view/state close-out: reasoning reclamation and consumed-compress-call
+   *  retirement (the two survivor byte-changers), the view-latch refresh that
+   *  rides every fold boundary (#3939 ⑤ — the fold is exactly where latches
+   *  refresh), sync-blocks survival and the finalize-pass tombstones/lastPassIds.
+   *  The turn pipeline is NOT run: the advisory recommend/nudge token scans over
+   *  the whole ledger history — the "full recompute" this issue names — are
+   *  absent, as are the gated-off absorb/filter/emergency nodes. Survivor
+   *  declaration stays byte-for-byte the #9232 shape: EVERY survivor is declared,
+   *  and the host's ledger comparison stays the gate that decides which become U
+   *  ops (untouched). */
   function computeFoldDelta(input: FoldDeltaInput): FoldDeltaResult {
-    const result = processTurn({
-      messages: input.messages,
-      state: input.state,
+    const configErrors = validateConfig(input.config);
+    if (configErrors.length > 0) {
+      warn(
+        `[acp-kernel] Config validation warnings: ${configErrors.join("; ")}. Thresholds may not fire correctly.`,
+      );
+    }
+    const ctx: PipelineContext = {
       config: input.config,
       tokenCount: input.tokenCount,
-      renderTags: input.renderTags ?? "none",
-    });
+      countTokens,
+    };
+    const initial: NodeIO = {
+      messages: input.messages,
+      state: input.state,
+      effects: {},
+    };
+    // #9621: the fold and the reasoning reclamation are TWO SEPARATE
+    // concerns, run as separate steps — the reclamation is no longer a node
+    // hidden inside the fold's node list. (The turn pipeline is still absent:
+    // the advisory recommend/nudge token scans — the "full recompute" this
+    // issue names — and the gated-off absorb/filter/emergency nodes never run.)
+    //
+    // STEP 1 — THE FOLD (the D+I product): reconcile-live-ids keeps echoed rows
+    // addressable; sync-blocks advances survival; prune IS the fold (covered
+    // rows out, carriers in at their anchors); pre-transform-snapshot stashes
+    // the pre-transform view for the latch.
+    // STEP 2 — THE REASONING RECLAMATION (the U product): a distinct concern
+    // from the fold. It blanks oversized reasoning in the folded view and
+    // declares WHICH rows it blanked (reasoningBlankRefs). It keeps its
+    // pipeline position (before the latch — applyViewLatch compares
+    // transformed.text against the pre-transform bytes, so the blank must land
+    // first) so the declared delta is unchanged.
+    // STEP 3 — THE FOLD'S CLOSE-OUT: hide-compress-calls retires consumed
+    // compress pairs; view-latch refreshes the latch at this fold boundary
+    // (#3939 ⑤ — the fold is exactly where latches refresh).
+    //
+    // runPipeline is a plain ordered fold over its node list, so splitting it
+    // into these steps is equivalent to the one list — the declared delta is
+    // byte-for-byte identical (the #9232-1 oracle pins that).
+    // #462: snapshot the raw inbound ids BEFORE any node runs — same
+    // discipline as processTurn (echo continuity + this pass's snapshot).
+    const inboundIds = input.messages.map((m) => m.id);
+    const folded = runPipeline(
+      [reconcileLiveIdsNode, syncBlocksNode, pruneNode, preTransformSnapshotNode],
+      initial,
+      ctx,
+    );
+    const reclaimed = runPipeline([reasoningBlankNode], folded, ctx);
+    const closed = runPipeline([hideCompressCallsNode, viewLatchNode], reclaimed, ctx);
+    const state = finalizePassState(closed.state, inboundIds);
+    // DECLARE the delta — the #9232 shape, byte-for-byte unchanged: D = the
+    // fold's retired rows, I = the carriers it inserted, survivors declared
+    // whole (the host's ledger comparison stays the gate that picks U's).
     const inputIdSet = new Set(input.messages.map((m) => m.id));
-    const outputIdSet = new Set(result.messages.map((m) => m.id));
+    const outputIdSet = new Set(closed.messages.map((m) => m.id));
     const deletedIds: string[] = [];
     for (const id of inputIdSet) {
       if (!outputIdSet.has(id)) deletedIds.push(id);
@@ -1306,7 +1384,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     const inserted: FoldDeltaInsertion[] = [];
     const updated: FoldDeltaUpdate[] = [];
     let prevOutId: string | null = null;
-    for (const m of result.messages) {
+    for (const m of closed.messages) {
       if (inputIdSet.has(m.id)) {
         updated.push({ id: m.id, message: m });
       } else {
@@ -1315,11 +1393,11 @@ export function createCore(ports: Ports = {}): CompressionCore {
       prevOutId = m.id;
     }
     return {
-      state: result.state,
+      state,
       deletedIds,
       inserted,
       updated,
-      reasoningBlankRefs: result.reasoningBlankRefs,
+      reasoningBlankRefs: reclaimed.effects.reasoningBlankRefs,
     };
   }
 
@@ -1478,69 +1556,6 @@ const RESPONSES_TURN_SEPARATOR_ID_PREFIX = "acp_turn_sep_";
 const assignRefsNode: PipelineNode = {
   name: "assign-refs",
   run(io, ctx) {
-    // #9160: the incremental pass hands the tail to the transforms, so the
-    // seed-scanning collectors below have nothing to read — the host's
-    // stage-1 snapshot (computed over the full ledger view) is the hand-off.
-    // undefined = full pass: scan the input exactly as before.
-    const snap = ctx.protectedSnapshot;
-    const hasProtection =
-      snap !== undefined ||
-      ctx.config.protectedTools.length > 0 ||
-      !!ctx.config.isToolProtected ||
-      !!ctx.config.isMessageProtected ||
-      (ctx.config.protectedLatestTools?.length ?? 0) > 0;
-    const latest =
-      snap !== undefined
-        ? snap.latest
-        : hasProtection
-          ? collectLatestProtected(io.messages, ctx.config)
-          : undefined;
-    // Refs keep the exact pre-#1947 layout for name-only patterns (a
-    // protected call's unnamed result keeps a foldable ref; actual folding
-    // paths pair via filterProtectedToolMessages). #1947 path patterns
-    // ("skill/<name>") carry the skill identity in the CALL's input only, so
-    // with any "/" pattern the refs pair as well — no pre-#1947 config can
-    // contain "/", so the legacy layout stays byte-for-byte unchanged.
-    const hasPathPatterns = (ctx.config.protectedTools ?? []).some((p) =>
-      p.includes("/"),
-    );
-    // #4289: compress exchanges whose result applied ZERO ranges (receipt
-    // starts "[Compression FAILED") are refuse, not metadata — they fold like
-    // ordinary messages so a failing compress loop cannot permanently bloat
-    // context. Both halves are recognized here via the failed-call id set in
-    // BOTH ref layouts (direct and path-pattern pairing), dialect-aware
-    // through ctx.config.isCompressTool (MCP-lane forms).
-    const failedCompressCallIds =
-      snap !== undefined
-        ? snap.failedCompressCallIds
-        : collectFailedCompressCallIds(io.messages, ctx.config);
-    const pathProtectedCallIds =
-      snap !== undefined
-        ? snap.pathProtectedCallIds
-        : hasProtection && hasPathPatterns
-          ? collectProtectedToolCallIds(io.messages, ctx.config)
-          : undefined;
-    // Unrecoverable media (no stored bytes AND no re-access handle) rides
-    // outside msg.text; folding one destroys it permanently with no restore
-    // behind it (#1188/#2609), so those messages get a BLOCKED ref — never
-    // advertised, never folded. #5620: ref-based media (remote URL / file id)
-    // is NOT blocked — its handle rides the stored summary (media-refs.ts)
-    // and decompress restores the original. Archivable inline images fold
-    // like text and stay citable by their numeric ref for
-    // decompress({ imageRef }) (#2607).
-    const protectedFn = (m: CoreMessage) =>
-      hasUnrecoverableMediaPayload(m) ||
-      (hasProtection
-        ? (pathProtectedCallIds
-            ? isMessageProtectedWithPairing(
-                m,
-                ctx.config,
-                pathProtectedCallIds,
-                failedCompressCallIds,
-              )
-            : isMessageProtected(m, ctx.config, failedCompressCallIds)) ||
-          (latest ? isMessageLatestProtected(m, latest) : false)
-        : false);
     // #9310: the ref map MUST cover the same array the recommendation engine
     // scans. In the incremental pass that array is ctx.ledgerView (the FULL
     // ledger), not io.messages (the fresh tail). Assigning refs to the tail only
@@ -1559,7 +1574,6 @@ const assignRefsNode: PipelineNode = {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
       egressPlaneOn: ctx.config.egressPlaneOn,
-      isProtected: protectedFn,
       // #8878: the outbound turn separator is never referenceable — it rides
       // the flow (occupies a rid) but carries no ref and no tag.
       shouldSkip: (m) =>
