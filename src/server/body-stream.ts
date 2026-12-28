@@ -762,6 +762,10 @@ class DiscardController {
 
     constructor(protocol: WireProtocol) {
         this.arrayKey = incrArrayKey(protocol);
+        // responses: the `input[].type === "additional_tools"` preamble items sit
+        // at the head (before the conversation's first message) and carry the
+        // wire's tool declaration channel (#5527) — the egress lane decision
+        // reads them out of the probe, so they must survive the discard.
         this.pinLeading = protocol === "openai" || protocol === "responses";
         this.allowLeadingTooling = protocol === "responses";
         // Reviewer A B1 class 4 / fix (c): only slide onto elements the probe
@@ -948,9 +952,11 @@ class DiscardController {
     }
 
     /** openai: bodySystemText parses the LEADING system/developer run — pin it
-     *  before any element bytes can be dropped. Runs once per slide until the
-     *  run ends (first non-system element, or an unparseable one — the probe
-     *  rejects those bodies anyway, exactly as legacy does). */
+     *  before any element bytes can be dropped. responses: the leading
+     *  `additional_tools` declaration items ride the same run (#5527 × #9633 —
+     *  the egress lane decision reads them off the probe). Runs once per slide
+     *  until the run ends (first element of neither kind, or an unparseable one
+     *  — the probe rejects those bodies anyway, exactly as legacy does). */
     private pinLeadingRun(scanner: StreamSpanScanner): void {
         if (!this.pinLeading || this.runEnded) return;
         const ms = scanner.messageSpans;
@@ -1467,4 +1473,3 @@ export function probeStreamedBody(
         imageProbeHit: scan.imageProbeHit,
     });
 }
-

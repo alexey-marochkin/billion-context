@@ -131,7 +131,7 @@ test("#841 schema: BILI arrays no longer add conversation_id to search_context (
 });
 
 test("#841 omitted or own conversation_id → current-session behavior unchanged", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     const session = makeSession("pfa-current");
     const core = compressInto(session);
@@ -144,7 +144,7 @@ test("#841 omitted or own conversation_id → current-session behavior unchanged
 });
 
 test("#1125 literal \"current\" (any case) resolves to the current session", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     const session = makeSession("pfa-real-id");
     const core = compressInto(session);
@@ -160,7 +160,7 @@ test("#1125 literal \"current\" (any case) resolves to the current session", () 
 });
 
 test("#841 self-reference via canonical alias keeps current-session semantics", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     const session = getSession("client-conv-1");
     const core = compressInto(session);
@@ -172,7 +172,7 @@ test("#841 self-reference via canonical alias keeps current-session semantics", 
 });
 
 test("#841 unknown conversation_id → FAILED with id echoed", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     const out = executeSearchContextTarget({ query: "auth", conversation_id: "pfa-nope" }, createCore(), "pfa-current", createInitialState()).text;
     assert.equal(out, '[search_context FAILED: unknown session "pfa-nope"]');
@@ -188,7 +188,7 @@ test("#841 foreign no-match and empty-state strings carry session scope", () => 
 });
 
 test("#841 resident historical session served from memory without disk", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     const old = getSession("pfa-resident");
     const core = compressInto(old);
@@ -245,7 +245,7 @@ for (const mode of ["shadow", "full"]) test(`#841 cold-loaded historical session
         else process.env.BILI_STORAGE_UNIFIED = savedMode;
         if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         _resetSessionsForTest();
         rmrf(dir);
     }
