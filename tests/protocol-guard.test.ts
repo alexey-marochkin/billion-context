@@ -24,6 +24,7 @@
  */
 import { strict as assert } from "node:assert";
 import test from "node:test";
+import { maskHeadersForLog } from "../src/log-mask.ts";
 
 import {
     PROTOCOL_HEADER_ALLOWLIST,
@@ -201,6 +202,28 @@ test("inspectProtocolHeaders tolerates the dsh llm-adapter declaration headers",
 test("allowlist keeps the dsh llm-adapter declaration headers", () => {
     assert.ok(PROTOCOL_HEADER_ALLOWLIST.has("x-deepseek-harness-compact"), "the declared-compaction signal");
     assert.ok(PROTOCOL_HEADER_ALLOWLIST.has("x-deepseek-harness-session-id"), "stamped on every dsh call (not consumed for identity, audit #8310)");
+});
+
+test("#9588: только DSH принимает заголовки учётной записи и расширений DSH 0.4", () => {
+    const headers = {
+        "X-DeepSeek-Harness-User-Id": "test-user",
+        "x-deepseek-harness-extension-field": "fixture",
+        "x-client-platform": "desktop-win",
+        "x-client-version": "0.4.0-rc.1",
+        "x-dsh-auth-token": "test-credential",
+    };
+    assert.deepEqual(inspectProtocolHeaders({ ...headers, "x-bili-plugin": "dsh", "anthropic-version": "2023-06-01" }), []);
+    assert.deepEqual(inspectProtocolHeaders({ ...headers, "x-bili-plugin": "pi" }), Object.keys(headers).map(k => k.toLowerCase()).sort());
+    assert.equal(maskHeadersForLog(headers)["x-dsh-auth-token"], "<masked 15 chars>");
+});
+
+test("#9588: DSH 0.4 не разрешает похожие имена, некорректные расширения и устаревшие заголовки", () => {
+    const rejected = ["x-bili-msg-ids", "x-client-unknown", "x-deepseek-harness-", "x-deepseek-harness-a--b", "x-dsh-auth-token-other"];
+    assert.deepEqual(inspectProtocolHeaders({
+        "x-bili-plugin": "dsh",
+        "x-deepseek-harness-user-id": "test-user",
+        ...Object.fromEntries(rejected.map(name => [name, "test"])),
+    }), rejected);
 });
 
 test("inspectProtocolHeaders tolerates auto-attached client-runtime families", () => {

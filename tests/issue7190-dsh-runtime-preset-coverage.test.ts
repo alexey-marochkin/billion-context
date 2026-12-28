@@ -199,6 +199,51 @@ test("#7190: ctx.get fallback — the registry is found by service name; a host 
     }
 });
 
+test("#9588: DSH 0.4 — поздний agentPresets оборачивается один раз и сохраняет режим handoff", async () => {
+    _resetDshCompactionVerdictForTest();
+    _resetDshCompactionGateTelemetryForTest();
+    try {
+        const registry = { register: async (definition: unknown) => definition };
+        const pending: Array<() => void> = [];
+        installRuntimePresetCoverage({
+            get: () => undefined,
+            inject: (deps, callback) => {
+                assert.deepEqual(deps, ["agentPresets"]);
+                pending.push(() => callback({ agentPresets: registry }));
+            },
+        });
+        assert.equal(pending.length, 1);
+        assert.equal(dshCompactionGateTelemetry()?.runtimeWrapped, undefined);
+        pending[0]();
+        assert.equal(dshCompactionGateTelemetry()?.runtimeWrapped, true);
+        const wrapped = registry.register;
+        pending[0]();
+        assert.equal(registry.register, wrapped);
+
+        const definition = presetDefinition([{ name: BASIC, config: { auto: true, maxTokens: 32768 } }]);
+        assert.equal(await registry.register(definition), definition, "без bili-native сохраняется штатный пресет");
+        declareDshCompactionActive(true);
+        assert.deepEqual(await registry.register(definition), presetDefinition([{ name: BASIC, config: { auto: false, maxTokens: 32768 } }]));
+        declareDshCompactionActive();
+        assert.deepEqual(await registry.register(definition), presetDefinition([{ name: BASIC, disabled: true, config: { auto: true, maxTokens: 32768 } }]));
+    } finally {
+        _resetDshCompactionVerdictForTest();
+        _resetDshCompactionGateTelemetryForTest();
+    }
+});
+
+test("#9588: готовый реестр сохраняет контекст вызывающего плагина Cordis без повторного ожидания", async () => {
+    _resetDshCompactionGateTelemetryForTest();
+    try {
+        const registry = { async register(this: unknown, _definition: unknown) { return this; } };
+        installRuntimePresetCoverage({ agentPresets: registry, inject: () => assert.fail("реестр уже готов") });
+        const caller = new Proxy(registry, {});
+        assert.equal(await caller.register(presetDefinition([])), caller);
+    } finally {
+        _resetDshCompactionGateTelemetryForTest();
+    }
+});
+
 // #7857 review (gate evidence, dsh 0.2.2-rc.5 / cordis 4.1.0): a strict fiber
 // host THROWS on a property no service resolution can back —
 // `cannot get property "agentPresets" without inject` — instead of returning

@@ -146,9 +146,10 @@ test("#3354 registerCompactionDisable: transform honors the entry predicate and 
 test("#3354 patch carriers agree: root bundle yml and launcher overlay carry the identical preset gate rows", () => {
     // #2631: normalize CRLF checkouts before the byte-exact includes
     const bundle = fs.readFileSync(path.join(TESTS_DIR, "..", "dsh.bundle.patch.yml"), "utf8").replaceAll("\r\n", "\n");
-    for (const id of ["preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"]) {
+    for (const id of ["preset-standard", "preset-ptc", "preset-minimal", "preset-cordis", "preset-chat"]) {
         const row = `- id: ${id}\n  inject: [${BILI_COMPACTION_DISABLE_SERVICE}]\n`;
         assert.ok(bundle.includes(row), `bundle yml must carry the ${id} gate row`);
+        assert.ok(PRESET_ROWS.includes(row), `launcher must carry the ${id} gate row`);
     }
     assert.ok(bundle.includes(PRESET_ROWS), "bundle yml must carry the gate rows contiguously");
     assert.ok(bundle.includes(GATE_INSERT), "bundle yml must mount the always-on gate entry (#3662)");

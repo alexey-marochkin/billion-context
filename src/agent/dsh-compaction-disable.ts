@@ -306,14 +306,26 @@ export function disableRuntimePresetCompaction(definition: unknown): unknown {
  * (Symbol-for mark); degrades silently when the host exposes no registry —
  * a host without it cannot runtime-register presets, so nothing is uncovered.
  */
-export function installRuntimePresetCoverage(ctx: CompactionDisableHost): void {
-    const registry = presetRegistryOf(ctx);
+function wrapPresetRegistry(registry: PresetRegistry | undefined): void {
     if (registry === undefined || typeof registry.register !== "function") return;
     if ((registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] === true) return;
     const original = registry.register;
-    registry.register = (definition: unknown) => original.call(registry, disableRuntimePresetCompaction(definition));
+    // В Cordis this.ctx принадлежит вызывающему плагину, а не установившему обёртку gate.
+    registry.register = function (this: unknown, definition: unknown) {
+        return original.call(this, disableRuntimePresetCompaction(definition));
+    };
     (registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] = true;
     noteRuntimeWrapped();
+}
+
+// #9588: в DSH 0.4 реестр становится доступен только после асинхронного Service.init.
+export function installRuntimePresetCoverage(ctx: CompactionDisableHost): void {
+    const registry = presetRegistryOf(ctx);
+    if (registry !== undefined) {
+        wrapPresetRegistry(registry);
+        return;
+    }
+    ctx.inject?.(["agentPresets"], (inner) => wrapPresetRegistry(presetRegistryOf(inner)));
 }
 
 export type CompactionDisableHost = {
@@ -325,6 +337,8 @@ export type CompactionDisableHost = {
     // #7190: cordis' generic service accessor (returns undefined for a
     // non-provided service, per dsh's own tool-subagent usage).
     get?: (name: string) => unknown;
+    loader?: { entries?: () => Iterable<unknown> };
+    inject?: (deps: string[], callback: (inner: CompactionDisableHost) => void) => unknown;
 };
 type MiddlewareSelf = { entry?: { options?: { name?: unknown } } | undefined };
 
