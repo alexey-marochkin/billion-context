@@ -3441,7 +3441,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
             // Проверяем до обрезки истории: не принимаем примеры из вывода команд за квитанции сжатия.
             const inherited = !!checkpoint?.hostSid && !hasFreshAnchor(ctx.agents.get?.(checkpoint.hostSid)?.session, checkpoint.sid);
             const body = await parsedBodyOnce(init);
-            if (body && typeof body === "object" && dropInheritedAnchors(body as Record<string, unknown>, inherited)) {
+            if (body && typeof body === "object" && dropInheritedAnchors(body as Record<string, unknown>, inherited, checkpoint?.messages)) {
                 init.body = JSON.stringify(body);
                 const headers = new Headers(init.headers);
                 headers.delete("content-encoding");

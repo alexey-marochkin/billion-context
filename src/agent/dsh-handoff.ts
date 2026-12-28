@@ -66,11 +66,50 @@ export function hasFreshAnchor(session: ReplaySurface | undefined, key: string):
     return false;
 }
 
+type UserText = { record: Record<string, unknown>; key: string; value: string };
+
+// В запросе провайдера нет source. Сверяем все пользовательские блоки с якорями в порядке DSH, включая
+// обычные цитаты. При неполном совпадении не угадываем, какой из одинаковых блоков служебный.
+function stripCheckpointAnchors(messages: unknown, fields: UserText[]): boolean {
+    if (!fields.length || !Array.isArray(messages)) return false;
+    const quotes: UserText[] = [];
+    let index = 0;
+    for (const msg of messages) {
+        if (msg?.role !== "user") continue;
+        const texts: string[] = [];
+        if (typeof msg.content === "string") texts.push(msg.content);
+        else if (Array.isArray(msg.content)) {
+            for (const part of msg.content) {
+                if (part?.type === "text" && typeof part.text === "string" && part.text.length) texts.push(part.text);
+            }
+        }
+        const tagged = texts.filter(value => hasDshAnchor(value, false));
+        if (!tagged.length) continue;
+        // Некоторые адаптеры объединяют несколько текстовых блоков в одну строку content.
+        const field = fields[index];
+        if (!field) return false;
+        const joined = texts.length > 1 && field.value !== tagged[0] && ["\n", "\n\n", ""].some(sep => texts.join(sep) === field.value);
+        for (const value of joined ? [field.value] : tagged) {
+            const current = fields[index++];
+            if (current?.value !== value) return false;
+            if (msg.source?.kind === "compact-checkpoint") quotes.push(current);
+        }
+    }
+    if (index !== fields.length) return false;
+    for (const { record, key, value } of quotes) record[key] = value.replace(anchor, "");
+    return quotes.length > 0;
+}
+
 // Только уже декодированная копия исходящего тела: не трогаем аргументы, подписи, рассуждения, ввод и журнал DSH.
-export function dropInheritedAnchors(payload: Record<string, unknown>, inherited = true): boolean {
+export function dropInheritedAnchors(payload: Record<string, unknown>, inherited = true, messages?: unknown): boolean {
     const conversation = payload.messages ?? payload.input ?? payload.contents;
     if (!Array.isArray(conversation)) return false;
     let changed = false;
+    const fields: UserText[] = [];
+    const capture = (record: Record<string, unknown>, key: string) => {
+        const value = record[key];
+        if (typeof value === "string" && hasDshAnchor(value, false)) fields.push({ record, key, value });
+    };
     const strip = (record: Record<string, unknown>, key: string, tool = true) => {
         const value = record[key];
         if (typeof value !== "string" || (!tool && !inherited) || !value.includes("\x3cbili-anchor ")) return;
@@ -84,6 +123,8 @@ export function dropInheritedAnchors(payload: Record<string, unknown>, inherited
     };
     for (const msg of conversation) {
         if (!msg || typeof msg !== "object") continue;
+        const user = messages !== undefined && msg.role === "user";
+        if (user) capture(msg, "content");
         const reply = msg.role === "assistant" || msg.role === "model" || msg.role === "tool";
         if (reply) strip(msg, "content", msg.role === "tool");
         if (msg.type === "function_call_output" || msg.type === "custom_tool_call_output") {
@@ -94,6 +135,7 @@ export function dropInheritedAnchors(payload: Record<string, unknown>, inherited
         if (!Array.isArray(parts)) continue;
         for (const part of parts) {
             if (!part || typeof part !== "object") continue;
+            if (user && !part.thought && !part.thoughtSignature && [undefined, "text", "input_text"].includes(part.type)) capture(part, "text");
             if (reply && !part.thought && [undefined, "text", "output_text", "input_text"].includes(part.type)) strip(part, "text", msg.role === "tool");
             if (part.type === "tool_result") {
                 strip(part, "content");
@@ -105,7 +147,7 @@ export function dropInheritedAnchors(payload: Record<string, unknown>, inherited
             }
         }
     }
-    return changed;
+    return stripCheckpointAnchors(messages, fields) || changed;
 }
 
 // Для небольших моделей нельзя вычитать фиксированный запас в 65536 из окна того же размера.
@@ -171,10 +213,12 @@ function collect(messages: readonly HistoryMessage[]) {
                 const carried: unknown = JSON.parse(previous.slice(prefix.length, split));
                 if (!Array.isArray(carried) || !carried.every(r => typeof r === "string")) throw new Error("Повреждён список запросов DSH");
                 requests.push(...carried);
-                history.push(previous.slice(split + notes.length));
-            } else history.push(text);
+                history.push(previous.slice(split + notes.length).replace(anchor, ""));
+            } else history.push(text.replace(anchor, ""));
         } else if (m.role === "assistant") {
-            if (text) history.push(`Assistant: ${text}`);
+            // Служебный якорь относится к исходному ответу, а не к его пересказу в новом журнале.
+            const answer = text.replace(anchor, "");
+            if (answer) history.push(`Assistant: ${answer}`);
             for (const c of m.content) {
                 if (c.type === "tool-call" && c.name === "compress" && c.id && c.arguments) folds.set(c.id, c.arguments);
             }

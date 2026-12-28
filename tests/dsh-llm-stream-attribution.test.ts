@@ -173,7 +173,7 @@ async function startMockProxy(): Promise<MockProxy> {
     return { origin: `http://127.0.0.1:${port}`, server };
 }
 
-test("DSH Codex WS receives scoped plugin identity and reuses the attributed socket", { timeout: 15_000 }, async () => {
+for (const compacted of [false, true]) test(`DSH Codex WS receives scoped plugin identity and reuses the attributed socket (checkpoint=${compacted})`, { timeout: 15_000 }, async () => {
     await withSetup(async (handle, proxy) => {
         const original = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
         const wss = new WebSocketServer({ noServer: true });
@@ -191,8 +191,13 @@ test("DSH Codex WS receives scoped plugin identity and reuses the attributed soc
             installNativeWebSocketIntercept(_nativeStateForTest());
             const Ctor = globalThis.WebSocket as unknown as new (url: string, options: { headers: Record<string, string> }) => WebSocket;
             handle.setInitiator(undefined);
+            const quote = 'Цитата\x3cbili-anchor rid="2544"\x3e\x3c/bili-anchor\x3e и продолжение';
+            const cp = { role: "user", source: { kind: "compact-checkpoint", compactionId: "ws2" },
+                content: [{ type: "text", text: "Резюме" }, { type: "text", text: quote }] };
             for (let turn = 0; turn < 2; turn++) {
-                const iterator = runWaterfall(handle.events, { sessionId: "ws-scoped-session" }, async function* () {
+                const prompt = { role: "user", content: `test turn ${turn}` };
+                const messages = compacted ? [cp, prompt] : [prompt];
+                const iterator = runWaterfall(handle.events, { sessionId: "ws-scoped-session", messages }, async function* () {
                     if (socket === undefined) {
                         socket = new Ctor("wss://chatgpt.com/backend-api/codex/responses", { headers: { "session-id": "provider-session" } });
                         await new Promise<void>((resolve, reject) => {
@@ -204,7 +209,8 @@ test("DSH Codex WS receives scoped plugin identity and reuses the attributed soc
                         socket!.addEventListener("message", () => resolve(), { once: true });
                         socket!.addEventListener("error", reject, { once: true });
                     });
-                    socket.send(JSON.stringify({ type: "response.create", model: "test-model", input: [{ role: "user", content: `test turn ${turn}` }] }));
+                    const input = compacted ? [{ role: "user", content: cp.content.map(({ text }) => ({ type: "input_text", text })) }, prompt] : [prompt];
+                    socket.send(JSON.stringify({ type: "response.create", model: "test-model", input }));
                     await ack;
                     yield turn;
                 });
@@ -213,9 +219,13 @@ test("DSH Codex WS receives scoped plugin identity and reuses the attributed soc
             assert.equal(upgrades.length, 1);
             assert.equal(upgrades[0].url, "/bili/https://chatgpt.com/backend-api/codex/responses");
             assert.equal(upgrades[0].headers["x-bili-plugin"], "dsh");
-            assert.equal(upgrades[0].headers["x-bili-plugin-conversation"], "ws-scoped-session");
+            assert.equal(upgrades[0].headers["x-bili-plugin-conversation"], compacted ? "ws-scoped-session:dsh-cp:ws2" : "ws-scoped-session");
             assert.equal(upgrades[0].headers["session-id"], "provider-session");
             assert.equal(frames.length, 2);
+            if (compacted) {
+                for (const frame of frames) assert.equal(JSON.parse(frame).input[0].content[1].text, "Цитата и продолжение");
+                assert.equal(cp.content[1].text, quote);
+            }
         } finally {
             socket?.close();
             for (const peer of wss.clients) peer.terminate();
@@ -657,16 +667,26 @@ test("side dispatches (declared purpose) ride verbatim; the main turn rides the 
                 `main turn: conversation cut to [anchor + delta] — got ${JSON.stringify(mainBody["messages"])}`);
 
             // Первая пересылка новой контрольной точки не может опираться на якорь из прежнего журнала.
-            const cp = { ...hostMsgs[0], source: { kind: "compact-checkpoint", compactionId: "revision-2" } };
+            const cp = { ...hostMsgs[0], source: { kind: "compact-checkpoint", compactionId: "revision-2" },
+                content: [{ type: "text", text: `Сводка: ${resTagged.content}` }] };
             const prior = [cp, ...hostMsgs.slice(1)];
-            init = { headers: { "content-type": "application/json" }, body: JSON.stringify(wire) };
+            const replay = JSON.stringify({ ...wire, messages: [{ role: "user", content: cp.content[0].text }, ...wire.messages.slice(1)] });
+            init = { headers: { "content-type": "application/json" }, body: replay };
             for await (const _chunk of runWaterfall(handle.events, { sessionId: "env-main-1", messages: prior }, async function* () {
                 assert.equal(_stateHeadersForTest()!(MODEL_URL)?.["x-bili-plugin-conversation"], "env-main-1:dsh-cp:revision-2");
                 await beforeSend(`${proxy.origin}/v1/chat/completions`, init);
                 yield 1;
             })) { /* drain */ }
-            assert.deepEqual(JSON.parse(init.body!).messages, [wire.messages[0], { role: "assistant", content: "old answer" }, wire.messages[2]]);
+            assert.deepEqual(JSON.parse(init.body!).messages, [{ role: "user", content: "Сводка: old answer" }, { role: "assistant", content: "old answer" }, wire.messages[2]]);
             assert.ok(resTagged.content.includes("bili-anchor"));
+            assert.equal(cp.content[0].text, `Сводка: ${resTagged.content}`);
+
+            const side = { body: replay };
+            for await (const _chunk of runWaterfall(handle.events, { sessionId: "env-main-1", messages: prior, purpose: "session-title" }, async function* () {
+                await beforeSend(`${proxy.origin}/v1/chat/completions`, side);
+                yield 1;
+            })) { /* drain */ }
+            assert.equal(side.body, replay);
 
             // 2. SIDE turn (declared purpose) → the fix: no envelope, no
             //    legacy id stamp — the full vendor body rides the side lane

@@ -4,6 +4,7 @@ import { disableBasicCompaction } from "../src/agent/dsh-compaction-disable.ts";
 import { checkpointKey, dropInheritedAnchors, handoffSummary, handoffRange, hasFreshAnchor, inputBudget, registerHandoff, splitBytes, type HistoryMessage } from "../src/agent/dsh-handoff.ts";
 import { findLastAnchorIndex } from "../src/agent/envelope-client.ts";
 import { scanAnchorTags } from "../src/server/egress-anchor.ts";
+import { probeIncrResend } from "../src/server/egress-incremental.ts";
 
 const text = (value: string) => ({ type: "text", text: value });
 const user = (value: string): HistoryMessage => ({ role: "user", source: { kind: "user" }, content: [text(value)] });
@@ -57,6 +58,70 @@ test("DSH: на восстановленной поверхности якорь
     assert.deepEqual(input, [{ role: "user", content: tag }, { type: "function_call_output", output: "receipt" },
         { role: "assistant", content: [{ type: "output_text", text: "answer" }, { type: "reasoning", text: tag }] }]);
     assert.equal(dropInheritedAnchors({ input }), false);
+});
+
+test("DSH: цитаты контрольной точки не становятся границей пересылки ни в одном протоколе", () => {
+    const tag = '\x3cbili-anchor rid="2544"\x3e\x3c/bili-anchor\x3e';
+    const quote = `Цитата${tag} и продолжение`;
+    const cp = { ...checkpoint, content: [text("Резюме"), text(quote), text(`Хвост${tag}`)] };
+    const host = [old, cp, latest];
+    const saved = structuredClone(host);
+    const formats = {
+        openai: (s: string) => ({ messages: [{ role: "user", content: `Резюме\nЦитата${s} и продолжение\nХвост${s}` }] }),
+        responses: (s: string) => ({ input: [{ role: "user", content: ["Резюме", `Цитата${s} и продолжение`, `Хвост${s}`].map(text => ({ type: "input_text", text })) }] }),
+        anthropic: (s: string) => ({ messages: [{ role: "user", content: [text("Резюме"), text(`Цитата${s} и продолжение`), text(`Хвост${s}`)] }] }),
+        google: (s: string) => ({ contents: [{ role: "user", parts: [{ text: "Резюме" }, { text: `Цитата${s} и продолжение` }, { text: `Хвост${s}` }] }] }),
+    };
+    for (const protocol of Object.keys(formats) as (keyof typeof formats)[]) {
+        const body = formats[protocol](tag);
+        const probe = () => probeIncrResend({ gate: { protocol, hasIdentity: true, pfOwned: false, responsesCompact: false }, gateOn: true, bodyText: JSON.stringify(body) });
+        assert.throws(probe, /ambiguous cut point/);
+        assert.equal(dropInheritedAnchors(body, true, host), true, protocol);
+        assert.deepEqual(body, formats[protocol](""));
+        assert.equal(probe(), null);
+        assert.equal(dropInheritedAnchors(body, true, host), false);
+    }
+    assert.deepEqual(host, saved);
+});
+
+test("DSH: одна цитата в сводке не вызывает отказ прокси и не перекрывает свежий якорь", () => {
+    const tag = '\x3cbili-anchor rid="45"\x3e\x3c/bili-anchor\x3e';
+    const cp = { ...checkpoint, content: [text(`Цитата${tag}`)] };
+    const input = [{ role: "user", content: cp.content[0].text! }];
+    const probe = () => probeIncrResend({ gate: { protocol: "responses", hasIdentity: true, pfOwned: false, responsesCompact: false },
+        gateOn: true, bodyText: JSON.stringify({ input }) });
+    assert.throws(probe, /non-server-reply/);
+    assert.equal(dropInheritedAnchors({ input }, true, [{ ...cp, content: [text(`Другой текст${tag}`)] }]), false);
+    input.push({ role: "assistant", content: `Ответ${tag}` }, { role: "user", content: "Продолжить" });
+    assert.equal(dropInheritedAnchors({ input }, false, [cp]), true);
+    assert.equal(input[0].content, "Цитата");
+    assert.equal(probe()?.hit.anchorRid, 45);
+});
+
+test("DSH: одинаковые цитаты в запросе и сводке различаются по источнику, свежий ответ остаётся границей", () => {
+    const tag = '\x3cbili-anchor rid="7"\x3e\x3c/bili-anchor\x3e';
+    const quote = `Ответ${tag}`;
+    const cp = { ...checkpoint, content: [text(quote)] };
+    const host = [user(quote), cp, user(quote)];
+    const input = [...host.map(() => ({ role: "user", content: quote })), { role: "assistant", content: quote }];
+    const body = { input };
+    assert.equal(dropInheritedAnchors(body, false, [cp]), false, "неоднозначная проекция");
+    assert.equal(dropInheritedAnchors(body, false, [user(quote), user(quote), user(quote)]), false);
+    assert.equal(dropInheritedAnchors(body, false, host), true);
+    assert.deepEqual(input.map(m => m.content), [quote, "Ответ", quote, quote]);
+    assert.equal(findLastAnchorIndex(input, "responses"), 3);
+    assert.equal(dropInheritedAnchors(body, false, host), false);
+});
+
+test("DSH: обработка нескольких сводок сохраняет подписи, изображения и аргументы вызовов", () => {
+    const tag = '\x3cbili-anchor rid="45"\x3e\x3c/bili-anchor\x3e';
+    const cp = { ...checkpoint, content: [text(`История${tag}`)] };
+    const second = { ...checkpoint, source: { ...checkpoint.source, compactionId: "next" }, content: [text(`Итог${tag}`)] };
+    const protectedParts = [{ thought: true, text: tag }, { thoughtSignature: "sig", text: tag },
+        { inlineData: { data: "AAAA" } }, { functionCall: { name: "write", args: { value: tag } } }];
+    const parts = [{ text: `История${tag}` }, ...structuredClone(protectedParts), { text: `Итог${tag}` }];
+    assert.equal(dropInheritedAnchors({ contents: [{ role: "user", parts }] }, true, [cp, second]), true);
+    assert.deepEqual(parts, [{ text: "История" }, ...protectedParts, { text: "Итог" }]);
 });
 
 test("DSH: цитата в выводе команды не режет историю через клиент и прокси, квитанция остаётся якорем", () => {
@@ -167,6 +232,20 @@ test("DSH: разрез UTF-8 восстанавливает исходное с
     const blocks = splitBytes(input, 134000);
     assert.ok(blocks.length > 1 && blocks.every(x => Buffer.byteLength(x) <= 134000 && !x.includes("�")));
     assert.equal(blocks.join(""), input);
+});
+
+test("DSH: старые якоря не переносятся ни в локальные выдержки, ни в запрос модели резюме", async () => {
+    const tag = '\x3cbili-anchor rid="2544"\x3e\x3c/bili-anchor\x3e';
+    const replies = [{ ...checkpoint, content: [text(`Раньше${tag}`)] }, { role: "assistant", content: [text(`Ответ${tag}`)] }];
+    const local = await handoffSummary(replies, 134000, 40000, async () => assert.fail());
+    assert.ok(local.endsWith("Раньше\n\nAssistant: Ответ"));
+    const messages = [...replies, { role: "assistant", content: [text("a".repeat(50000))] }];
+    const large = await handoffSummary(messages, 134000, 40000, async chunk => {
+        assert.ok(!chunk.includes(tag));
+        return "Кратко";
+    });
+    assert.ok(large.endsWith("Кратко"));
+    assert.equal(replies[1].content[0].text, `Ответ${tag}`);
 });
 
 test("DSH: порции учитывают подтверждённые свёртки, но не рассуждения, незавершённые вызовы или данные произвольных инструментов", async () => {
