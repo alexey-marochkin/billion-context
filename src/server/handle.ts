@@ -1752,6 +1752,7 @@ async function handleRequest(
         // proxy-mode traffic never reaches it because the plugin header gate
         // fails first).
         const sideAgent = pluginRequestAgentHeader(req.headers);
+        const toolPreamble = incrHit?.preambleToolItems;
         // #5135: claude code session-title sidecar (proxy mode, header-less):
         // fires ~1ms ahead of the first main turn under the SAME
         // x-claude-code-session-id. Recognize it by shape so it neither claims
@@ -1856,13 +1857,13 @@ async function handleRequest(
         // isZcodeAuxRequest doc comment in src/server/side-request.ts.
         const zcodeAuxSidecar = isZcodeAuxRequest(req.headers);
         const sideRequestLike = !countTokens && !responsesCompact && protocol !== null
-            && (isSideRequest(parsed, declaredPiMainTurn ? "main" : sideAgent, declaredPurpose)
+            && (isSideRequest(parsed, declaredPiMainTurn ? "main" : sideAgent, declaredPurpose, toolPreamble)
                 // #2503: dsh title sidecar — its output budget grew past the
                 // <=200 heuristic on dsh 0.2.1-alpha.2 (preset 64 -> 4096);
                 // recognize it by system text so it keeps the raw key instead
                 // of forking onto a persisted |sub: ghost (#2241 scenario A).
                  || (pluginAgentHeader(req.headers) === "dsh" && sideAgent !== "main"
-                     && isDshTitleRequest(parsed))
+                     && isDshTitleRequest(parsed, toolPreamble))
                  // #4438: dsh auto-review sidecar (classifyRisk). Live-stamp gate
                  // like the title clause: an UNSTAMPED review already keys verbatim
                  // here (dshPersona is false without the header), so this disjunct
@@ -3114,7 +3115,7 @@ async function handleRequest(
         // the extraction response, not a main turn, and seeding
         // outputBudgetHighWater from it would poison the first starved restore
         // (same class as the #1897/#2500 skip).
-        const structuredOutputUtility = isStructuredOutputCall(parsed);
+        const structuredOutputUtility = isStructuredOutputCall(parsed, toolPreamble);
         // #6636: a tool-less audio-output request (TTS on the chat wire) is
         // the same category — a one-shot utility call under the main session
         // id. It rides the #388 side passthrough via isSideRequest, and must
@@ -3122,7 +3123,7 @@ async function handleRequest(
         // spoken reply, not a main turn, and seeding
         // outputBudgetHighWater from it would poison the first starved
         // restore (same class as the #1897/#2500/#5073 skip).
-        const audioOutputUtility = isAudioOutputCall(parsed);
+        const audioOutputUtility = isAudioOutputCall(parsed, toolPreamble);
         // #546: restore a client-shrunk output budget BEFORE the side gate so a
         // tool-carrying main request re-enters the pipeline at full budget (see
         // restoreOutputBudget for the starvation mechanism). #1665/#1840: the
@@ -3134,14 +3135,14 @@ async function handleRequest(
         // outputBudgetHighWater from it would poison the first starved restore
         // (title requests arrive FIRST, at session start). Starved all-bili requests
         // never reach here demoted: stripLeakedBiliTools vetoes them per #546.
-        if (!demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility) {
+        if (!sideRequestLike && !demotedSide && !serverToolUtility && !structuredOutputUtility && !audioOutputUtility) {
             // #3438: the dsh host contract (pi-ai buildBaseOptions) stamps the model-declared
             // maxTokens on every main turn, so on this lane a below-ceiling tool-carrying
             // budget is a raw-history collapse, not intent — arm the mid-band rescue.
             // The plugin-stamped lane is the live path; the clientHint arm is defensive —
             // it matches only if some dsh build's wire identity is literally "dsh".
             const dshRestoreLane = pluginAgent === "dsh" || session.metadata.clientHint === "dsh";
-            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), dshRestoreLane);
+            restoreOutputBudget(parsed, session, log, resolveKnownOutputCeiling(req.headers, parsed as Record<string, unknown>, opts.routes, providerDestUrl, opts.sessionHeader, requestModel), dshRestoreLane, toolPreamble);
         }
         // #896: the per-scope output-headroom cap (compress.outputHeadroomMaxPct,
         // three-level merge; default 0.25, aligned with billion-context-pi).
@@ -3323,7 +3324,7 @@ async function handleRequest(
         // dsh 0.2.1-alpha.2 (preset maxOutputTokens 64 -> 4096); recognize it by
         // system text so it keeps the raw key instead of forking onto a persisted
         // |sub: ghost (#2241 scenario A). Explicit main intent still vetoes.
-        const dshTitleSidecar = pluginAgentHeader(req.headers) === "dsh" && requestAgent !== "main" && isDshTitleRequest(parsed);
+        const dshTitleSidecar = pluginAgentHeader(req.headers) === "dsh" && requestAgent !== "main" && isDshTitleRequest(parsed, toolPreamble);
         // #4438: the review blob must ride the #388 passthrough (kernel state
         // untouched, usage never settles the main baseline) regardless of stamp.
         // Shape + dsh EVIDENCE: the live plugin stamp, or the session's sticky
@@ -3348,7 +3349,7 @@ async function handleRequest(
         // #5135: ccTitleSidecar joins the intent set so the title call rides
         // the #388 passthrough (kernel state untouched) like every other
         // recognized side request.
-        const sideIntent = isSideRequest(parsed, declaredPiMainTurn ? "main" : requestAgent, declaredPurpose) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
+        const sideIntent = isSideRequest(parsed, declaredPiMainTurn ? "main" : requestAgent, declaredPurpose, toolPreamble) || dshTitleSidecar || dshReviewSidecar || dshSingleShotSidecar || ccTitleSidecar
             || grokAuxSidecar || mcodeTitleSidecar || mcodeOneShotSidecar || gooseSingleShotSidecar || codebuddyCompactionSidecar || codebuddyAuxSidecar || opencodeTitleSidecar || zcodeAuxSidecar;
         // #388/#2157 follow-up: side requests must not touch kernel state under
         // a public-fork receipt either. The receipt's first-request check above

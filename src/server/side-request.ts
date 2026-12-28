@@ -6,6 +6,7 @@ import { type ResolvedImageBilling } from "../image-tokens.js";
 import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES, RULE_TOOL_NAME } from "acp-kernel";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "../compress-tool.js";
 import { dshCarrierRawMarkers } from "../durable-message-guards.js";
+import { declaredToolEntries } from "../session-self-heal.js";
 import { outputBudgetField, readOutputBudget, writeOutputBudget, type OutputBudgetField } from "./budget.js";
 
 // #6752: the output-budget field plumbing lives in budget.ts now (generic wire
@@ -26,6 +27,14 @@ export { outputBudgetField, readOutputBudget, writeOutputBudget, type OutputBudg
 // (x-bili-plugin-agent) and a known side-request agent is a side req by
 // definition regardless of budget.
 export const SIDE_REQUEST_MAX_TOKENS = 200;
+
+// В Responses инструменты могут быть только в преамбуле (#8665, #9669).
+// Для отложенного разбора input=null: читаем уже извлечённые объявления, не восстанавливая историю.
+function hasToolSurface(p: Record<string, unknown>, preamble?: readonly unknown[]): boolean {
+    if (Array.isArray(p.tools) && p.tools.length > 0) return true;
+    const input = p.input ?? preamble;
+    return Array.isArray(input) && declaredToolEntries({ input }, "responses").length > 0;
+}
 
 /** #6880: the auxiliary purposes dsh's GenerateOptions.purpose carries on the
  *  wire today: session-title (session-title-llm), compaction (compaction-basic
@@ -166,10 +175,10 @@ const STRUCTURED_FORMAT_TYPES: ReadonlySet<string> = new Set(["json_schema", "js
  *  restoreOutputBudget skip in handle.ts, the same category as the #2500
  *  server-tool predicate — can never demote a tool-carrying main turn.
  *  `{type:"text"}` is plain prose and does not count. */
-export function isStructuredOutputCall(parsed: unknown): boolean {
+export function isStructuredOutputCall(parsed: unknown, preamble?: readonly unknown[]): boolean {
     if (!parsed || typeof parsed !== "object") return false;
     const p = parsed as Record<string, unknown>;
-    if (Array.isArray(p.tools) && p.tools.length > 0) return false;
+    if (hasToolSurface(p, preamble)) return false;
     const text = p.text;
     const format = p.response_format
         ?? (text !== null && typeof text === "object" ? (text as { format?: unknown }).format : undefined);
@@ -198,16 +207,16 @@ export function isStructuredOutputCall(parsed: unknown): boolean {
  *  fold state simply does not advance; the ACP decoration is never needed
  *  for the reply to work, and the next tool-carrying turn rejoins the full
  *  pipeline. */
-export function isAudioOutputCall(parsed: unknown): boolean {
+export function isAudioOutputCall(parsed: unknown, preamble?: readonly unknown[]): boolean {
     if (!parsed || typeof parsed !== "object") return false;
     const p = parsed as Record<string, unknown>;
-    if (Array.isArray(p.tools) && p.tools.length > 0) return false;
+    if (hasToolSurface(p, preamble)) return false;
     const audio = p.audio;
     if (audio === null || typeof audio !== "object" || Array.isArray(audio)) return false;
     return Object.keys(audio).length > 0;
 }
 
-export function isSideRequest(parsed: unknown, requestAgent?: string, purpose?: string): boolean {
+export function isSideRequest(parsed: unknown, requestAgent?: string, purpose?: string, preamble?: readonly unknown[]): boolean {
     if (!parsed || typeof parsed !== "object") return false;
     if (requestAgent !== undefined && SIDE_REQUEST_AGENTS.has(requestAgent)) return true;
     if (requestAgent === "main") return false;
@@ -224,7 +233,7 @@ export function isSideRequest(parsed: unknown, requestAgent?: string, purpose?: 
     // never re-anchor the main session's nudge baseline (#1595) and nothing
     // gets injected into it. Explicit host intent above still outranks this.
     if (isServerToolUtilityCall(p)) return true;
-    if (Array.isArray(p.tools) && p.tools.length > 0) return false;
+    if (hasToolSurface(p, preamble)) return false;
     // #5073: a toolless request that demands a structured JSON reply is a
     // utility call, not an agent turn (memory-extraction daemons such as
     // Hindsight that inherit the host's HTTPS_PROXY, with a large output
@@ -262,10 +271,10 @@ export const DSH_TITLE_SYSTEM_PREFIX = "Create a concise title for an AI coding-
 // field while messages[] holds only the user blob; reading messages[] alone
 // (#2503) let the sidecar claim the raw anchor and fork the real conversation
 // onto a |sub:<fp> ghost. systemCarrierTexts (src/util.ts) reads every wire.
-export function isDshTitleRequest(parsed: unknown): boolean {
+export function isDshTitleRequest(parsed: unknown, preamble?: readonly unknown[]): boolean {
     if (!parsed || typeof parsed !== "object") return false;
     const p = parsed as Record<string, unknown>;
-    if (Array.isArray(p.tools) && p.tools.length > 0) return false;
+    if (hasToolSurface(p, preamble)) return false;
     return systemCarrierTexts(p).some((t) => t.startsWith(DSH_TITLE_SYSTEM_PREFIX));
 }
 
@@ -321,7 +330,7 @@ export function isDshAutoReviewRequest(protocol: string | null, parsed: unknown)
     const p = parsed as Record<string, unknown>;
     // Same no-tools veto as isSideRequest/isDshTitleRequest: any action surface
     // marks an agent turn, not the reviewer's one-shot call.
-    if (Array.isArray(p.tools) && p.tools.length > 0) return false;
+    if (hasToolSurface(p)) return false;
     // The fixed reviewer policy on ANY wire's system carrier (top-level system,
     // instructions, systemInstruction.parts, or a role:system entry in
     // messages[]/input[]) — systemCarrierTexts reads them all (#3149 lesson).
@@ -412,7 +421,7 @@ export function isDshSingleShotSidecar(protocol: string | null, parsed: unknown)
     if (protocol === null || !parsed || typeof parsed !== "object") return false;
     const p = parsed as Record<string, unknown>;
     // Same no-tools veto as isSideRequest/isDshTitleRequest/isDshAutoReviewRequest.
-    if (Array.isArray(p.tools) && p.tools.length > 0) return false;
+    if (hasToolSurface(p)) return false;
     // A sidecar carries its own persona; an empty system is the kernel's
     // empty-instructions path, not this gate's business.
     if (!systemCarrierTexts(p).some((t) => t.trim().length > 0)) return false;
@@ -468,7 +477,7 @@ export function isClaudeCodeTitleRequest(protocol: string | null, parsed: unknow
     if (protocol === null || !parsed || typeof parsed !== "object") return false;
     const p = parsed as Record<string, unknown>;
     // Same no-tools veto as isSideRequest/isDshTitleRequest/isDshAutoReviewRequest.
-    if (Array.isArray(p.tools) && p.tools.length > 0) return false;
+    if (hasToolSurface(p)) return false;
     const entries = protocol === "responses" ? p.input : protocol === "google" ? p.contents : p.messages;
     // Exactly ONE entry total: on the anthropic wire the system rides top-level,
     // so any extra messages[] row (a role:system entry included) is a replayed
@@ -543,7 +552,7 @@ export function isMcodeOneShotAuxRequest(protocol: string | null, parsed: unknow
     const p = parsed as Record<string, unknown>;
     // Same no-tools veto as isSideRequest/isDshTitleRequest: any action surface
     // marks an agent turn.
-    if (Array.isArray(p.tools) && p.tools.length > 0) return false;
+    if (hasToolSurface(p)) return false;
     const entries = protocol === "responses" ? p.input : protocol === "google" ? p.contents : p.messages;
     if (!Array.isArray(entries)) return false;
     let users = 0;
@@ -598,7 +607,7 @@ export function isOpencodeTitleRequest(protocol: string | null, parsed: unknown)
     if (protocol === null || !parsed || typeof parsed !== "object") return false;
     const p = parsed as Record<string, unknown>;
     // No-tools veto (same discipline as every clause above).
-    if (Array.isArray(p.tools) && p.tools.length > 0) return false;
+    if (hasToolSurface(p)) return false;
     // opencode 2.x: the title carrier IS the identity — no budget bar on this
     // path. The carrier is version-pinned evidence and the caller gates on the
     // opencode User-Agent, so a budgeted variant of the title call is still the
@@ -1073,6 +1082,7 @@ export function restoreOutputBudget(
     outputCeiling?: number,
     /** #3438: true when this lane's host stamps the model-declared maxTokens onto every main turn by contract (dsh/pi-ai buildBaseOptions default) — see the doc above. */
     dshLane?: boolean,
+    preamble?: readonly unknown[],
 ): void {
     const field = outputBudgetField(parsed);
     if (!field) return;
@@ -1095,14 +1105,14 @@ export function restoreOutputBudget(
         clearNoCeilingDegraded(session, modelName);
         // #3438: dsh-lane mid-band with NO known ceiling — bili cannot judge
         // collapse from intent here, so forward verbatim but surface the gap once.
-        if (dshLane === true && ceiling === undefined && Array.isArray(p.tools) && p.tools.length > 0 && noteDshMidBandNoCeilingWarning(session.id, modelName)) {
+        if (dshLane === true && ceiling === undefined && hasToolSurface(p, preamble) && noteDshMidBandNoCeilingWarning(session.id, modelName)) {
             log("warn", `[${session.id}] dsh-lane main request carries output budget ${value} with NO known output ceiling for model=${modelName} — cannot tell a raw-history collapse from deliberate intent, forwarding verbatim; declare the model's max output (providers.<url>.models."${modelName}".output) to arm the mid-band collapse rescue (#3438)`);
         }
         return;
     }
     // Starved or #3438-collapsed main request (budget + tools present). A side
     // request (no tools) never reaches here — restoring it would break its side status.
-    if (!Array.isArray(p.tools) || p.tools.length === 0) return;
+    if (!hasToolSurface(p, preamble)) return;
     const highWaterRaw = session.metadata.outputBudgetHighWater;
     const highWater = typeof highWaterRaw === "number" && highWaterRaw > SIDE_REQUEST_MAX_TOKENS ? highWaterRaw : undefined;
     let target = highWater;

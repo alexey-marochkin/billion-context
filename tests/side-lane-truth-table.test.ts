@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { demoteGate, DSH_TITLE_SYSTEM_PREFIX, isDshTitleRequest, isOpencodeTitleRequest, isSideRequest, OPENCODE_TITLE_SYSTEM_PREFIX, resolveSideLane, SIDE_REQUEST_AGENTS, SIDE_REQUEST_MAX_TOKENS } from "../src/server/side-request.ts";
 import { PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginPurposeHeader, pluginRequestAgentHeader } from "../src/plugin.ts";
+import { isStructuredOutputCall, restoreOutputBudget } from "../src/server/side-request.ts";
 
 // #2170 measure 1: exhaustive truth-table pin for the two extracted lane
 // decision functions. These tables ARE the regression net: any future edit to
@@ -101,6 +102,35 @@ test("resolveSideLane: no fork input exists — intent-certain side requests rid
 
 test("SIDE_REQUEST_MAX_TOKENS stays 200 (budget-heuristic width is load-bearing)", () => {
     assert.equal(SIDE_REQUEST_MAX_TOKENS, 200);
+});
+
+test("#8664/#8866: полная и отложенная преамбулы Codex восстанавливают только бюджет рабочего запроса", () => {
+    const tools = [{ type: "additional_tools", tools: [{ type: "function", name: "edit" }] }];
+    for (const deferred of [false, true]) {
+        const preamble = deferred ? tools : undefined;
+        const input = deferred ? null : tools;
+        const body = { input, max_output_tokens: 16, text: { format: { type: "json_schema" } } };
+        assert.equal(isSideRequest(body, undefined, undefined, preamble), false);
+        assert.equal(isStructuredOutputCall(body, preamble), false);
+        assert.equal(isSideRequest(body, "title", undefined, preamble), true);
+        assert.equal(isSideRequest(body, undefined, "auto-review", preamble), true);
+        const session = { id: "codex", metadata: {} };
+        for (const value of [16, 1024, 52028]) {
+            const request = { ...body, max_output_tokens: value };
+            restoreOutputBudget(request, session, () => {}, 128000, true, preamble);
+            assert.deepEqual(request, { ...body, max_output_tokens: 128000 });
+            assert.equal(request.input, input);
+        }
+        const other = { input, max_output_tokens: 1024 };
+        restoreOutputBudget(other, session, () => {}, 128000, false, preamble);
+        assert.equal(other.max_output_tokens, 1024);
+    }
+    for (const item of [null, {}, { type: "additional_tools" }, { type: "additional_tools", tools: [] }, { type: "message", tools }]) {
+        const body = { input: [item], max_output_tokens: 16 };
+        assert.equal(isSideRequest(body), true);
+        restoreOutputBudget(body, { id: "empty", metadata: {} }, () => {}, 128000, true);
+        assert.equal(body.max_output_tokens, 16);
+    }
 });
 
 test("isSideRequest sanity anchors for the table above (agent wins, main never demotes, tools veto, budget path)", () => {
