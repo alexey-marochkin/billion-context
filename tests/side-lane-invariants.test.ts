@@ -23,6 +23,7 @@ import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
 import { outputBudgetField as budgetFieldFromBudget, readOutputBudget as readFromBudget, writeOutputBudget as writeFromBudget } from "../src/server/budget.ts";
 import { outputBudgetField as budgetFieldFromSide, readOutputBudget as readFromSide, writeOutputBudget as writeFromSide } from "../src/server/side-request.ts";
+import { renderAnchorTag, scanAnchorTags } from "../src/server/egress-anchor.ts";
 
 // #2170 measure 2: behavioral invariants of the #388 side lane, on the dsh
 // plugin wire (the host whose regression started this — #2156/#2157/#2164).
@@ -43,6 +44,23 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-side-inv-"));
 test.after(() => rmSync(testRoot, { recursive: true, force: true }));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = testRoot;
+
+// В следующий запрос возвращаем ответ прокси целиком, включая выданный им якорь (#9633).
+async function anthropicReply(response: Response) {
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    const { role, content } = JSON.parse(text) as { role: string; content: unknown[] };
+    assert.equal(role, "assistant");
+    assert.ok(Array.isArray(content));
+    return { role, content };
+}
+
+async function closeServer(server: http.Server) {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+}
 
 async function harness() {
     const dir = mkdtempSync(join(testRoot, "run-"));
@@ -68,7 +86,7 @@ async function harness() {
                       : { id: "msg_test", role: "assistant", content: [{ type: "text", text: "answer" }], usage: { input_tokens: 10000, output_tokens: 10 } }));
             });
         });
-        server.listen(0, "127.0.0.1", () => resolve({ url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, close: async () => { server.close(); } }));
+        server.listen(0, "127.0.0.1", () => resolve({ url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, close: () => closeServer(server) }));
     });
     const proxy = await startServer({ port: 0, host: "127.0.0.1", upstream: upstream.url, routes: { [upstream.url]: { models: { "claude-test": { context: 400000 } } } }, modelContextLimit: 400000, kernelConfig: defaultConfig(400000), compress: { injectTool: true, injectNudge: true, preserveRecentMessages: 1, preserveRecentTokens: 0, minCompressRangeChars: 100 }, promptCache: { routing: "auto" }, sessionHeader: "x-acp-session", log: false, debug: false, passthrough: false, autoUpdate: false, mitm: { enabled: false, domains: [] } } as ProxyOptions);
     await once(proxy, "listening");
@@ -84,7 +102,7 @@ async function harness() {
         const body: Record<string, unknown> = { model: "claude-test", max_tokens: maxTokens, stream: false, system, messages: msgs };
         if (tools !== undefined) body.tools = tools;
         const response = await fetch(`${origin}/bili/${upstream.url}/v1/messages`, { method: "POST", headers, body: JSON.stringify(body) });
-        assert.equal(response.status, 200, await response.text());
+        return anthropicReply(response);
     };
     // dsh-shaped request sender (responses wire: instructions is the system carrier)
     const dshRespSend = async (conversationId: string, input: unknown[], instructions: string, maxTokens = 1024, tools?: unknown[]) => {
@@ -92,9 +110,18 @@ async function harness() {
         const body: Record<string, unknown> = { model: "claude-test", max_output_tokens: maxTokens, instructions, input };
         if (tools !== undefined) body.tools = tools;
         const response = await fetch(`${origin}/bili/${upstream.url}/v1/responses`, { method: "POST", headers, body: JSON.stringify(body) });
-        assert.equal(response.status, 200, await response.text());
+        const text = await response.text();
+        assert.equal(response.status, 200, text);
+        const { output } = JSON.parse(text) as { output: unknown[] };
+        assert.ok(Array.isArray(output));
+        return output;
     };
-    return { request, forwarded, dshSend, dshRespSend, origin, upstreamUrl: upstream.url, close: async () => { store.cancelAll(); proxy.close(); upstream.close(); await new Promise((r2) => setTimeout(r2, 50)); } };
+    const close = async () => {
+        store.cancelAll();
+        await Promise.all([closeServer(proxy), upstream.close()]);
+        store.closeQuietly();
+    };
+    return { request, forwarded, dshSend, dshRespSend, origin, upstreamUrl: upstream.url, store, close };
 }
 
 const mainMsg = (n: number) => ({ role: "user", content: `main turn ${n} `.repeat(120) });
@@ -153,8 +180,12 @@ test("(B) main/side interleavings converge to the main-only baseline (ordering i
                 () => h.dshSend(conv, [mainMsg(0), mainMsg(1), { role: "user", content: "Generate a title." }], "title", "You generate short titles.", 1024),
             ];
             let sideCursor = 0;
+            const history: unknown[] = [];
             const mainTurn = async (n: number) => {
-                await h.dshSend(conv, [mainMsg(n)], "main", "MAIN OPERATING SYSTEM", 256);
+                history.push(mainMsg(n));
+                const reply = await h.dshSend(conv, history, "main", "MAIN OPERATING SYSTEM", 256);
+                assert.equal(scanAnchorTags(JSON.stringify(reply)).length, 1, `main ${n}: один серверный якорь`);
+                history.push(reply);
                 if (includeSide && sideCursor < sidePool.length && rnd() < 0.45) {
                     await sidePool[sideCursor++]();
                 }
@@ -223,7 +254,7 @@ test("(E) side requests never claim the persona anchor on the responses wire (#2
         // main traffic does — a TOOL-LESS single-entry turn would now ride
         // the side lane (the single-shot sidecar shape) and defer the anchor
         // claim to the next replay.
-        await h.dshRespSend(conv, [mainMsg(0)], "MAIN OPERATING SYSTEM", 256, [{ type: "function", name: "bash", description: "run a shell command", parameters: { type: "object", properties: {} } }]);
+        const output = await h.dshRespSend(conv, [mainMsg(0)], "MAIN OPERATING SYSTEM", 256, [{ type: "function", name: "bash", description: "run a shell command", parameters: { type: "object", properties: {} } }]);
         const main = resolveConversation(conv).session!;
         assert.ok(Object.keys(main.state.messageRefs.byRaw).length >= 1, "main refs under the raw key");
         // side shape: tiny budget, no tools, own utility instructions —
@@ -235,11 +266,17 @@ test("(E) side requests never claim the persona anchor on the responses wire (#2
         let kids = all.filter((s) => s.id.startsWith(conv + "|"));
         assert.equal(kids.length, 0, `side request must not mint a persona fork, got ${all.map((s) => s.id).join(", ")}`);
         assert.equal(main.stats.requests, 1, "side request counts nowhere");
+        // При отложенном разборе системная инструкция может быть внутри input, а не в instructions.
+        const titleInput = [{ role: "developer", content: "Create a concise title for an AI coding-assistant session." }, mainMsg(0)];
+        await h.dshRespSend(conv, titleInput, "", 12000);
+        assert.deepEqual(h.forwarded.at(-1)?.input, titleInput);
+        assert.equal(main.stats.requests, 1, "inline title instruction does not claim the session");
         // full-budget review persona with round-trip history: pre-GA this
         // minted a `|sub:<fp>` design fork (the #2203 fix itself); under the
         // #7525 GA contract the stamped id rides the raw key verbatim — no
         // fork, and the turn counts on the shared session.
         await h.dshRespSend(conv, [
+            mainMsg(0), ...output,
             { role: "user", content: "REVIEW: tool call risk assessment" },
             { role: "assistant", content: "UNSAFE" },
             { role: "user", content: "REVIEW: second tool call risk assessment" },
@@ -262,8 +299,8 @@ test("(E2) empty-persona dsh traffic rides the raw key — no persona machine, n
         // personaConversationOrder entirely (empty system = the kernel's
         // non-anchoring semantics) — the id stays verbatim and no |sub:*
         // session may appear, on any wire, for the whole conversation.
-        await h.dshSend(conv, [mainMsg(0)], undefined, "", 256);
-        await h.dshSend(conv, [mainMsg(0), { role: "assistant", content: "answer" }, mainMsg(1)], undefined, "", 256);
+        const reply = await h.dshSend(conv, [mainMsg(0)], undefined, "", 256);
+        await h.dshSend(conv, [mainMsg(0), reply, mainMsg(1)], undefined, "", 256);
         let all = listSessions();
         assert.ok(all.some((s) => s.id === conv), "raw key claimed verbatim");
         assert.equal(all.filter((s) => s.id.startsWith(conv + "|")).length, 0,
@@ -279,8 +316,9 @@ test("(E2) empty-persona dsh traffic rides the raw key — no persona machine, n
         // GA (pre-GA it minted a design fork; #7525: stamped id is verbatim
         // regardless of the persona system) — reuse (E)'s shapes once.
         const conv3 = "persona-live";
-        await h.dshSend(conv3, [mainMsg(0)], undefined, "MAIN OPERATING SYSTEM", 256, [{ name: "bash", description: "run a shell command", input_schema: { type: "object", properties: {} } }]);
+        const first = await h.dshSend(conv3, [mainMsg(0)], undefined, "MAIN OPERATING SYSTEM", 256, [{ name: "bash", description: "run a shell command", input_schema: { type: "object", properties: {} } }]);
         await h.dshSend(conv3, [
+            mainMsg(0), first,
             { role: "user", content: "Aux persona task one." },
             { role: "assistant", content: "done one" },
             { role: "user", content: "Aux persona task two." },
@@ -366,7 +404,7 @@ test("(G) extracted pipeline module keeps the side-lane boundary (#1440 P2 cut 3
     const text = readFileSync(fileURLToPath(new URL("../src/server/handle.ts", import.meta.url)), "utf8");
     const laneInternals = /\bSIDE_REQUEST_MAX_TOKENS\b|\bSIDE_REQUEST_AGENTS\b|\bDemoteGateSignals\b|\bSideLaneSignals\b|\bSideLaneDecision\b|\bBILI_TOOL_NAMES\b|\bOutputBudgetField\b|\boutputBudgetField\b|\breadOutputBudget\b|\bwriteOutputBudget\b|\b_resetNoOutputCeilingWarningsForTest\b/;
     assert.doesNotMatch(text, laneInternals, "handle.ts must stay decoupled from the side-lane engine internals");
-    const allowlist = new Set(["hasLeakedBiliToolsOnly", "hasSingleShotBudget", "isAudioOutputCall", "isClaudeCodeTitleRequest", "isCodebuddyAuxPurpose", "isDshAutoReviewRequest", "isDshSingleShotSidecar", "isDshTitleRequest", "isMcodeOneShotAuxRequest", "isMcodeTitleRequest", "isOpencodeTitleRequest", "isResponsesServerToolSingleShot", "isServerToolUtilityCall", "isSideRequest", "isStructuredOutputCall", "isZcodeAuxRequest", "resolveSideLane", "demoteGate", "stripLeakedBiliTools", "restoreOutputBudget", "sideRequestGuard"]);
+    const allowlist = new Set(["hasLeakedBiliToolsOnly", "hasSingleShotBudget", "isAudioOutputCall", "isAuxiliarySidecarByHeaders", "isClaudeCodeTitleRequest", "isCodebuddyAuxPurpose", "isDshAutoReviewRequest", "isDshSingleShotSidecar", "isDshTitleRequest", "isMcodeOneShotAuxRequest", "isMcodeTitleRequest", "isOpencodeTitleRequest", "isResponsesServerToolSingleShot", "isServerToolUtilityCall", "isSideRequest", "isStructuredOutputCall", "isZcodeAuxRequest", "resolveSideLane", "demoteGate", "stripLeakedBiliTools", "restoreOutputBudget", "sideRequestGuard"]);
     let sawImport = false;
     for (const m of text.matchAll(/\{([^}]*)\}\s*from\s*["'][^"']*side-request\.js["']/g)) {
         sawImport = true;
@@ -519,10 +557,10 @@ test("(L) #4352 anthropic persona gate is side-vetoed: BOTH shapes ride the raw 
                 headers: { "content-type": "application/json", "x-claude-code-session-id": conv },
                 body: JSON.stringify({ model: "claude-test", stream: false, max_tokens: maxTokens, system, messages: msgs }),
             });
-            assert.equal(r.status, 200, await r.text());
+            return anthropicReply(r);
         };
         // main turn anchors the raw key (claude-code main persona)
-        await ccSend("You are Claude Code, Anthropic's official CLI for Claude. You are an interactive agent.", [mainMsg(0)], 256);
+        const reply = await ccSend("You are Claude Code, Anthropic's official CLI for Claude. You are an interactive agent.", [mainMsg(0)], 256);
         const session = resolveConversation(conv).session!;
         assert.equal(session.stats.requests, 1, "main turn counted once on the parent");
         const sessions = listSessions().length;
@@ -537,12 +575,13 @@ test("(L) #4352 anthropic persona gate is side-vetoed: BOTH shapes ride the raw 
         assert.equal(resolveConversation(conv).session!.stats.requests, 1, "side call never counts on the parent");
         assert.equal(listSessions().length, sessions, "side call must not fork a |sub lane");
 
-        // full-budget shape: the SAME sub persona system + disjoint history.
+        // full-budget shape: the SAME sub persona system + a new branch after the reply.
         // Pre-GA this minted a `|sub:<fp>` design fork (proof the verbatim
         // above was the sideRequestLike conjunct, not a dead gate); under the
         // #7525 GA contract the stamped id rides verbatim even at full budget
         // (no agent-id header → no #970 split either): NO new session.
         await ccSend("You are a file search specialist for the parent session.", [
+            mainMsg(0), reply,
             { role: "user", content: "sub-user-1" },
             { role: "assistant", content: "sub-assistant-1" },
             { role: "user", content: "sub-user-2" },
@@ -648,7 +687,7 @@ test("(N) #6104 dsh 0.2.2 review shape: banner-shifted policy + replayed user bo
             { role: "user", content: "PENDING_ACTION\n{\"tool\":\"bash\",\"args\":{\"command\":\"ls\"}}" },
         ];
         // The main turn anchors the raw key.
-        await h.dshSend(conv, [mainMsg(0)], "main", "MAIN OPERATING SYSTEM", 256);
+        const reply = await h.dshSend(conv, [mainMsg(0)], "main", "MAIN OPERATING SYSTEM", 256);
         assert.equal(resolveConversation(conv).session!.stats.requests, 1, "main turn anchors the raw key");
         const hits = h.forwarded.length;
 
@@ -662,7 +701,7 @@ test("(N) #6104 dsh 0.2.2 review shape: banner-shifted policy + replayed user bo
 
         // The next main turn still resolves to the SAME session and keeps
         // compressing — the ledger-damage symptom was that it did not.
-        await h.dshSend(conv, [mainMsg(0), { role: "assistant", content: "answer" }, mainMsg(1)], "main", "MAIN OPERATING SYSTEM", 256);
+        await h.dshSend(conv, [mainMsg(0), reply, mainMsg(1)], "main", "MAIN OPERATING SYSTEM", 256);
         assert.equal(resolveConversation(conv).session!.stats.requests, 2, "the next main turn lands on the raw key, not a drifted lane");
         assert.equal(listSessions().filter((s) => s.id.startsWith(conv + "|")).length, 0, "no drift on the main leg");
 
@@ -674,17 +713,21 @@ test("(N) #6104 dsh 0.2.2 review shape: banner-shifted policy + replayed user bo
             .filter((s) => s.id === id || s.id.startsWith(id + "|"))
             .reduce((n, s) => n + (s.stats?.requests ?? 0), 0);
         const convTools = "rev6104-tools";
-        await h.dshSend(convTools, [mainMsg(0)], "main", "MAIN OPERATING SYSTEM", 256);
+        const toolsReply = await h.dshSend(convTools, [mainMsg(0)], "main", "MAIN OPERATING SYSTEM", 256);
         const hitsT = h.forwarded.length;
-        await h.dshSend(convTools, BLOBS, undefined, POLICY, 384000, [{ name: "bash", input_schema: { type: "object" } }]);
+        const tools = [{ name: "bash", input_schema: { type: "object" } }];
+        await h.dshSend(convTools, [mainMsg(0), toolsReply, ...BLOBS], undefined, POLICY, 384000, tools);
         assert.equal(h.forwarded.length, hitsT + 1);
         assert.equal(countAll(convTools), 2, "tools-shape request rides the full pipeline (unchanged veto)");
+        // Без ответа в истории единственная причина не считать BLOBS проверкой — tools.
+        await h.dshSend("rev6104-tools-first", BLOBS, undefined, POLICY, 384000, tools);
+        assert.equal(countAll("rev6104-tools-first"), 1, "tools alone veto the side lane on bootstrap");
 
         // Veto B — an assistant turn inside the body is a real resend, not the
         // review (the load-bearing replay veto now that the user count is out).
         const convReplay = "rev6104-replay";
-        await h.dshSend(convReplay, [mainMsg(0)], "main", "MAIN OPERATING SYSTEM", 256);
-        await h.dshSend(convReplay, [...BLOBS.slice(0, 2), { role: "assistant", content: "earlier answer" }, ...BLOBS.slice(2)], undefined, POLICY, 384000);
+        const earlier = await h.dshSend(convReplay, BLOBS.slice(0, 2), "main", "MAIN OPERATING SYSTEM", 256);
+        await h.dshSend(convReplay, [...BLOBS.slice(0, 2), earlier, ...BLOBS.slice(2)], undefined, POLICY, 384000);
         assert.equal(countAll(convReplay), 2, "an assistant turn keeps the request on the main pipeline");
     } finally {
         await h.close();
@@ -733,6 +776,66 @@ test("(O) #7009: the preflight egress-fuse probe block is structurally unreachab
         await h.close();
     }
 });
+
+async function assertAuxiliaryQuote(wire: "messages" | "responses") {
+    const h = await harness();
+    try {
+        const conv = `quote-test-${wire}`;
+        const main = async (history: unknown[]) => wire === "messages"
+            ? [await h.dshSend(conv, history, "main", "MAIN OPERATING SYSTEM", 256)]
+            : h.dshRespSend(conv, history, "MAIN OPERATING SYSTEM", 256, [{ type: "function", name: "bash", parameters: { type: "object" } }]);
+        const reply = await main([mainMsg(0)]);
+        const anchors = scanAnchorTags(JSON.stringify(reply));
+        assert.equal(anchors.length, 1, "основной ответ содержит серверный якорь");
+        const quote = `quoted ${renderAnchorTag(anchors[0].rid)} end`;
+        const sideBody = wire === "messages"
+            ? { model: "claude-test", system: "test", max_tokens: 2000, messages: [mainMsg(0), { role: "user", content: [{ type: "text", text: quote }] }] }
+            : { model: "claude-test", instructions: "test", max_output_tokens: 2000, input: [mainMsg(0), { role: "user", content: [{ type: "input_text", text: quote }] }] };
+        const session = resolveConversation(conv).session!;
+        const state = () => ({
+            requests: session.stats.requests, inputTokens: session.stats.inputTokens, contextTokens: session.stats.contextTokens,
+            refs: structuredClone(session.state.messageRefs), snapshot: structuredClone(session.pluginSnapshot),
+            rows: h.store.egressOpLogStore()!.egressStateView(session.id),
+        });
+        const before = state();
+        assert.equal(before.requests, 1);
+        assert.ok(before.rows.some((row) => row.rid === anchors[0].rid));
+        const send = async (headers: Record<string, string>) => {
+            const response = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/${wire}`, {
+                method: "POST", headers: { "content-type": "application/json", "x-acp-session": conv, ...headers },
+                body: JSON.stringify(sideBody),
+            });
+            const text = await response.text();
+            if (response.status !== 200) assert.match(text, /non-server-reply/);
+            else assert.deepEqual(scanAnchorTags(text), [], "служебный ответ не получает якорь");
+            return response.status;
+        };
+        const plugin = { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conv };
+        const side = { ...plugin, "x-bili-plugin-purpose": "session-title" };
+        for (const headers of [side, { ...side, "x-bili-plugin-turn": "1" }, { ...plugin, "x-bili-plugin-agent": "title" }]) {
+            const hits = h.forwarded.length;
+            assert.equal(await send(headers), 200);
+            assert.equal(h.forwarded.length, hits + 1);
+            assert.deepEqual(h.forwarded.at(-1), sideBody);
+            assert.deepEqual(state(), before);
+        }
+        assert.equal(await send({ ...side, "x-bili-plugin-agent": "main" }), 500);
+        assert.equal(await send({ ...side, "x-bili-plugin-purpose": "conversation" }), 500);
+        assert.equal(await send({ "x-bili-plugin-purpose": "session-title" }), 500);
+        assert.equal(await send(plugin), 500);
+        assert.equal(h.forwarded.length, 4);
+        assert.deepEqual(state(), before);
+        await main([mainMsg(0), ...reply, mainMsg(1)]);
+        assert.equal(session.stats.requests, 2);
+        assert.doesNotMatch(JSON.stringify(h.forwarded.at(-1)), /quoted/);
+    } finally {
+        await h.close();
+    }
+}
+
+for (const wire of ["messages", "responses"] as const) {
+    test(`DSH /${wire}: цитата якоря в служебном запросе не запускает сборку и не меняет разговор`, () => assertAuxiliaryQuote(wire));
+}
 
 // #2170 duty (lane-guard): the egress identity gate (owner ruling
 // 2026-12-14, handle.ts `!clientProvided` branch) refuses anonymous traffic

@@ -39,7 +39,26 @@ export function checkpointKey(sid: string, messages: unknown): string {
 }
 
 const anchor = /\x3cbili-anchor rid="\d{1,15}"\x3e\x3c\/bili-anchor\x3e/g;
+const anchorOnly = /^\x3cbili-anchor rid="\d{1,15}"\x3e\x3c\/bili-anchor\x3e$/;
 type ReplaySurface = { surface?: { nodes: readonly number[] }; eventAt?: (seq: number) => unknown };
+
+// Признаём только отдельный служебный элемент, который выпускает сам прокси (#9470).
+// Любые добавочные данные, включая подпись или encrypted_content, исключают удаление.
+function isProxyAnchor(item: unknown): boolean {
+    if (!item || typeof item !== "object" || Object.keys(item).length !== 3) return false;
+    const { type, id, summary } = item as Record<string, unknown>;
+    if (type !== "reasoning" || typeof id !== "string" || !/^rs_bili-anchor_\d+$/.test(id)) return false;
+    if (!Array.isArray(summary) || summary.length !== 1) return false;
+    const part = summary[0];
+    return part?.type === "summary_text" && Object.keys(part).length === 2
+        && typeof part.text === "string" && anchorOnly.test(part.text);
+}
+
+// DSH сохраняет отдельный маркер Responses как блок reasoning, а не text.
+function carriesAnchor(message: HistoryMessage, tool: boolean): boolean {
+    return message.content.some(c => c.type === "text" ? hasDshAnchor(c.text ?? "", tool)
+        : !tool && c.type === "reasoning" && anchorOnly.test(c.text ?? ""));
+}
 
 // В результате инструмента сервер ставит якорь только в конце квитанции compress.
 // Посреди вывода команды это пример кода, а не указание отрезать начало чата.
@@ -61,7 +80,7 @@ export function hasFreshAnchor(session: ReplaySurface | undefined, key: string):
             return key.endsWith(`:dsh-cp:${event.data.source.compactionId}`) && reply > seq;
         }
         if (reply < 0 && (event.type === "assistant/message" || event.type === "tool/result") &&
-            event.data?.message?.content.some(c => c.type === "text" && hasDshAnchor(c.text ?? "", event.type === "tool/result"))) reply = seq;
+            event.data?.message && carriesAnchor(event.data.message, event.type === "tool/result")) reply = seq;
     }
     return false;
 }
@@ -110,6 +129,13 @@ export function dropInheritedAnchors(payload: Record<string, unknown>, inherited
     const conversation = payload.messages ?? payload.input ?? payload.contents;
     if (!Array.isArray(conversation)) return false;
     let changed = false;
+    if (inherited && conversation === payload.input) {
+        const retained = conversation.filter(item => !isProxyAnchor(item));
+        if (retained.length !== conversation.length) {
+            payload.input = retained;
+            changed = true;
+        }
+    }
     const fields: UserText[] = [];
     const capture = (record: Record<string, unknown>, key: string, parts?: unknown[]) => {
         const value = record[key];
@@ -363,8 +389,9 @@ export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary
         if (!overflow && !changed && !retrySwitch && !(lastWindow && lastWindow > cap) && !acp) {
             if (!firstStep || !coldReplay?.()) return false;
             // Повторно открытый чат с выданным якорем продолжит инкрементальную отправку.
-            if (messages.some(m => (m?.role === "assistant" || m?.role === "tool") &&
-                m.content.some(c => c.type === "text" && hasDshAnchor(c.text ?? "", m.role === "tool")))) return false;
+            const checkpointSeq = before.nodes[messages.findLastIndex(m => m?.source?.kind === "compact-checkpoint")]?.seq ?? -1;
+            if (messages.some((m, i) => before.nodes[i].seq > checkpointSeq && (m?.role === "assistant" || m?.role === "tool") &&
+                carriesAnchor(m, m.role === "tool"))) return false;
         }
         if (!await enabled(session.id)) return false;
         signal.throwIfAborted();

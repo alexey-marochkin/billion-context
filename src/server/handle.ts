@@ -952,6 +952,13 @@ async function handleRequest(
     let bodyText: string | undefined;
     let bodyParseDeferred = false;
     let deferredMsgCount = 0;
+    // У служебного вызова DSH своя полная история. Цитата ответа основного чата в ней
+    // не является границей повтора. Без объявления плагина или при явном main проверка остаётся.
+    const rawDeclaredPurpose = pluginPurposeHeader(req.headers);
+    const declaredPurpose = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION ? undefined : rawDeclaredPurpose;
+    const sideAgent = pluginRequestAgentHeader(req.headers);
+    const dshAuxiliary = pluginAgentHeader(req.headers) === "dsh" && sideAgent !== "main" &&
+        (declaredPurpose !== undefined || sideAgent === "title");
     // #8966: set when the rid-anchored incremental probe arms; carried into the
     // lane prepare so it can decode only the delta tail instead of the whole
     // re-sent conversation. Undefined => legacy full parse.
@@ -1022,7 +1029,7 @@ async function handleRequest(
         // the same header set the streaming path excludes) never arm the probe:
         // their payload is not the session conversation, so it must not be
         // deferred to a synth nor bootstrapped into the ledger.
-        if (!bodyParseDeferred && protocol !== null && !countTokens && !isAuxiliarySidecarByHeaders(req.headers)) {
+        if (!bodyParseDeferred && protocol !== null && !countTokens && !dshAuxiliary && !isAuxiliarySidecarByHeaders(req.headers)) {
             const incrResult = probeIncrResend({
                 gate: {
                     protocol,
@@ -1071,6 +1078,7 @@ async function handleRequest(
     // (vetted when it arrived as a tail in an earlier turn) — and hand it over
     // as the deferred override.
     let incrComparable: boolean | undefined;
+    let bootstrapMessages: unknown[] | undefined;
     if (incrHit !== undefined) {
         if (incrHit.threads !== undefined) {
             // #9214: a threads delta IS the parsed messages array — there are no
@@ -1082,6 +1090,9 @@ async function handleRequest(
                 deltaEls.push(JSON.parse(incrHit.body.sliceText(span.start, span.end)));
             }
             incrComparable = comparableHistory(deltaEls);
+            // Только у первого запроса здесь весь диалог. Хвост после якоря нельзя
+            // принять за отдельный запрос заголовка или проверки действия.
+            if (incrHit.bootstrap && sideAgent !== "main") bootstrapMessages = deltaEls;
         } catch (err) {
             // #9044: a delta element we cannot parse means we cannot certify this
             // turn as text-comparable — fail closed (the fork gate refuses) rather
@@ -1751,8 +1762,10 @@ async function handleRequest(
         // subset (same short-circuit discipline as the demotedSide gate below;
         // proxy-mode traffic never reaches it because the plugin header gate
         // fails first).
-        const sideAgent = pluginRequestAgentHeader(req.headers);
         const toolPreamble = incrHit?.preambleToolItems;
+        const sideInputBody = bootstrapMessages && incrHit
+            ? { ...parsed as Record<string, unknown>, [incrHit.arrayKey]: bootstrapMessages }
+            : parsed;
         // #5135: claude code session-title sidecar (proxy mode, header-less):
         // fires ~1ms ahead of the first main turn under the SAME
         // x-claude-code-session-id. Recognize it by shape so it neither claims
@@ -1762,16 +1775,7 @@ async function handleRequest(
         // conversation source — the exact population #4774 routes through the
         // resolver — never opened globally.
         const ccTitleSidecar = sideAgent !== "main" && claudeAnthropicPersonaOrderApplies(req.headers)
-            && isClaudeCodeTitleRequest(protocol, parsed);
-        // #6880: normalize the declared purpose for the SIDE classification
-        // (and the lane log below) — one parse, marker-gated. The
-        // "conversation" sentinel the post-#6883 plugin stamps on MAIN turns
-        // means "no declared auxiliary purpose", so it is indistinguishable
-        // from the absent header here (an aux dispatch never carries the
-        // sentinel: dsh leaves purpose unset for ordinary conversation and
-        // the plugin only stamps the real value).
-        const rawDeclaredPurpose = pluginPurposeHeader(req.headers);
-        const declaredPurpose = rawDeclaredPurpose === PLUGIN_PURPOSE_CONVERSATION ? undefined : rawDeclaredPurpose;
+            && isClaudeCodeTitleRequest(protocol, sideInputBody);
         // #6884 (pi's leg of the #6880 declaration; cross-agent session-id
         // audit in discussions/6884): the "conversation" sentinel means
         // DIFFERENT things per client. dsh derives it ("dsh left
@@ -1863,7 +1867,7 @@ async function handleRequest(
                 // recognize it by system text so it keeps the raw key instead
                 // of forking onto a persisted |sub: ghost (#2241 scenario A).
                  || (pluginAgentHeader(req.headers) === "dsh" && sideAgent !== "main"
-                     && isDshTitleRequest(parsed, toolPreamble))
+                     && isDshTitleRequest(sideInputBody, toolPreamble))
                  // #4438: dsh auto-review sidecar (classifyRisk). Live-stamp gate
                  // like the title clause: an UNSTAMPED review already keys verbatim
                  // here (dshPersona is false without the header), so this disjunct
@@ -1873,7 +1877,7 @@ async function handleRequest(
                  // below carries the sticky-binding leg that covers the unstamped
                  // incident topology.
                  || (pluginAgentHeader(req.headers) === "dsh" && sideAgent !== "main"
-                     && isDshAutoReviewRequest(protocol, parsed))
+                     && isDshAutoReviewRequest(protocol, sideInputBody))
                  // #5656/#5584: the generic dsh single-shot sidecar — no action
                  // surface + one-shot body, ANY system text. The per-feature
                  // pins above stay; this closes the structural hole that let
@@ -1882,7 +1886,7 @@ async function handleRequest(
                  // conversation onto a persisted `|sub:<fp>` ghost.
                  || (pluginAgentHeader(req.headers) === "dsh" && sideAgent !== "main"
                      && hasSingleShotBudget(parsed)
-                     && isDshSingleShotSidecar(protocol, parsed))
+                     && isDshSingleShotSidecar(protocol, sideInputBody))
                  // #5135: the claude code title sidecar stays off the raw-key
                  // anchor claim and off the kernel pipeline entirely.
                  || ccTitleSidecar
@@ -2318,6 +2322,10 @@ async function handleRequest(
             }
         }
         const sessionId = anonAffinity ? anonAffinity.sessionId : conversation;
+        // Контрольная точка DSH задаёт отдельный журнал. Совпадающая история (включая
+        // полный префикс субагента) не означает наследование в любом направлении.
+        const dshCheckpoint = pluginAgent === "dsh" && pluginConversation === sessionId
+            && /:dsh-cp:[a-zA-Z0-9_-]{1,128}$/.test(sessionId);
         // Tag every downstream log line of THIS request with the session id
         // ([sess=<id>] via AsyncLocalStorage — zero call-site changes across the
         // codebase): the web log view and plain grep can now pull process-level
@@ -2417,7 +2425,7 @@ async function handleRequest(
         // #4942: async seam — on network storage backends a memory miss must
         // be able to reload from the DB instead of starting a fresh session.
         const session = await getSessionAsync(sessionId, { protocol, upstreamOrigin, label: clientLabel ?? (anonAffinity ? `prefix-affinity ${anonAffinity.tailHash.slice(0, 8)}` : undefined) });
-        if (clientProvided && !anonAffinity && !countTokens && !responsesCompact && !sideRequestLike && !session.legacyForkChecked && protocol !== null) {
+        if (clientProvided && !dshCheckpoint && !anonAffinity && !countTokens && !responsesCompact && !sideRequestLike && !session.legacyForkChecked && protocol !== null) {
             try {
                 await maybeAdoptLegacyForkLane({ session, protocol, parsed, upstreamOrigin, log });
             } catch (err) {
@@ -2501,7 +2509,7 @@ async function handleRequest(
                 ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
                 ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
-        } else if (clientProvided && zcodeMemory === undefined) {
+        } else if (clientProvided && !dshCheckpoint && zcodeMemory === undefined) {
             // #1486: track identified clients' chains too, so a resume that
             // forks a NEW client id (cc --resume) can be matched back to its
             // parent across requests and proxy restarts (the #499 snapshot
@@ -2703,7 +2711,7 @@ async function handleRequest(
         // now set) skips the redundant read-only link; on a miss the link
         // lands on the SAME first request (pi RLM children: no replay, link
         // as before — no deferral, no timing change).
-        if (clientProvided && !anonAffinity && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false) {
+        if (clientProvided && !dshCheckpoint && !anonAffinity && session.stats.requests === 0 && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined && opts.resumeInheritance !== false) {
             const loadParent = (id: string): Session | undefined => peekSession(id) ?? getStore().loadSync(id, { protocol, upstreamOrigin }) ?? undefined;
             // #5608-B: where the honest-NULL arm actually lives — the PROVEN
             // identity paths only: weak/strong resume adoptions (maybeAdoptResume,
@@ -2899,8 +2907,9 @@ async function handleRequest(
             // request only: stats.requests increments later in the prepare
             // lanes, so this fires at most once per session. anonAffinity is
             // structurally null here (only the anonymous lane sets it),
-            // leaving exactly three skip reasons.
-            const skipReason = session.metadata.derivedFromSessionId !== undefined ? "derivedFromSessionId"
+            // leaving the explicit isolation and session-policy reasons below.
+            const skipReason = dshCheckpoint ? "dsh-checkpoint"
+                : session.metadata.derivedFromSessionId !== undefined ? "derivedFromSessionId"
                 : session.metadata.publicForkReceipt !== undefined ? "publicForkReceipt"
                 : "resumeInheritance=false";
             log("debug", `[${sessionId}] [resume-inheritance] skipped: ${skipReason} (#4264)`);
@@ -3324,7 +3333,7 @@ async function handleRequest(
         // dsh 0.2.1-alpha.2 (preset maxOutputTokens 64 -> 4096); recognize it by
         // system text so it keeps the raw key instead of forking onto a persisted
         // |sub: ghost (#2241 scenario A). Explicit main intent still vetoes.
-        const dshTitleSidecar = pluginAgentHeader(req.headers) === "dsh" && requestAgent !== "main" && isDshTitleRequest(parsed, toolPreamble);
+        const dshTitleSidecar = pluginAgentHeader(req.headers) === "dsh" && requestAgent !== "main" && isDshTitleRequest(sideInputBody, toolPreamble);
         // #4438: the review blob must ride the #388 passthrough (kernel state
         // untouched, usage never settles the main baseline) regardless of stamp.
         // Shape + dsh EVIDENCE: the live plugin stamp, or the session's sticky
@@ -3335,7 +3344,7 @@ async function handleRequest(
         // call precedes any stamped main turn) the request falls through to the
         // full pipeline: no folded blocks exist yet, so the #2432 rebase gate is
         // inert there — documented residual, not a silent hole.
-        const dshReviewSidecar = requestAgent !== "main" && isDshAutoReviewRequest(protocol, parsed)
+        const dshReviewSidecar = requestAgent !== "main" && isDshAutoReviewRequest(protocol, sideInputBody)
             && (pluginAgentHeader(req.headers) === "dsh"
                 || (typeof session.metadata.pluginAgent === "string" && session.metadata.pluginAgent === "dsh"));
         // #5656/#5584: the generic single-shot sidecar joins the intent set so
@@ -3343,7 +3352,7 @@ async function handleRequest(
         // no-touch) instead of claiming the raw-key anchor; the sticky-bound leg
         // mirrors #4438 — the extension client can arrive unstamped.
         const dshSingleShotSidecar = requestAgent !== "main" && hasSingleShotBudget(parsed)
-            && isDshSingleShotSidecar(protocol, parsed)
+            && isDshSingleShotSidecar(protocol, sideInputBody)
             && (pluginAgentHeader(req.headers) === "dsh"
                 || (typeof session.metadata.pluginAgent === "string" && session.metadata.pluginAgent === "dsh"));
         // #5135: ccTitleSidecar joins the intent set so the title call rides
@@ -3389,7 +3398,7 @@ async function handleRequest(
             // model's real window. overflowArmTokens is set ONLY by an upstream
             // context-overflow 400 and cleared by the next real usage report.
             const armedForGuard = typeof session.stats.overflowArmTokens === "number" && session.stats.overflowArmTokens > 0 ? session.stats.overflowArmTokens : 0;
-            const guard = sideRequestGuard(parsed, protocol, reqConfig.modelContextLimit, imageBillingFor(opts, route?.rewrittenUrl ?? upstreamOrigin), imageTokenCapFor(opts, route?.rewrittenUrl ?? upstreamOrigin), headroomCap, armedForGuard, imageReserveFor(session, protocol, parsed, opts, route?.rewrittenUrl ?? upstreamOrigin), shouldReserveOutputHeadroom(protocol, normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin), requestModel));
+            const guard = sideRequestGuard(sideInputBody, protocol, reqConfig.modelContextLimit, imageBillingFor(opts, route?.rewrittenUrl ?? upstreamOrigin), imageTokenCapFor(opts, route?.rewrittenUrl ?? upstreamOrigin), headroomCap, armedForGuard, imageReserveFor(session, protocol, sideInputBody, opts, route?.rewrittenUrl ?? upstreamOrigin), shouldReserveOutputHeadroom(protocol, normalizeUpstreamOrigin(route?.rewrittenUrl ?? upstreamOrigin), requestModel));
             if (guard.blocked) {
                 log("warn", `[${session.id}] side request (~${guard.estimate} tokens) ≥ effective window ${guard.limit} (model=${reqModel ?? "?"}) — NOT forwarded: guaranteed upstream 400 (side requests bypass preflight by design, #388)`);
                 if (!res.headersSent && !res.writableEnded && !res.destroyed) {

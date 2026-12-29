@@ -14,10 +14,9 @@
  *      production shape that used to brick);
  *   2. after a full restart the persisted constants (incl. the high-water mark)
  *      are applied, and the cold first compress — the exact call that used to
- *      brick — books WITHOUT faulting (the kernel re-fills every stamp from the
- *      message's own frozen bytes.ts: carried branch, byte-identical);
- *   3. the load derives no tsStamps, the cold delta state carries the refilled
- *      stamps (bytes.ts values), and the stored view stays byte-equal across
+ *      brick — books WITHOUT faulting (the delta keeps the frozen bytes.ts);
+ *   3. the load derives no tsStamps, the next turn refills them from the
+ *      messages' own bytes.ts, and the stored view stays byte-equal across
  *      the whole cycle (no live row was re-stamped).
  */
 
@@ -88,7 +87,7 @@ function persistable(session: ReturnType<typeof makeSession>, messages: CoreMess
 
 const VIEW_KEY = (rows: { msgid: string; bytes: unknown }[]) => rows.map((r) => [r.msgid, r.bytes]);
 
-test("#9332: cold restart — the first compress re-fills stamps from the frozen bytes, never from the ledger clock", async () => {
+test("#9332: cold restart — compress preserves frozen timestamps and the next turn refills stamps from bytes, not the ledger clock", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-9332-cold-restart-"));
     let store = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
     _setStoreForTest(store);
@@ -208,6 +207,7 @@ test("#9332: cold restart — the first compress re-fills stamps from the frozen
         // 2a. the persisted constants ARE applied at load
         assert.equal((loaded.state as { timestampsHighWaterRefSeq?: number }).timestampsHighWaterRefSeq, hwm,
             "the persisted high-water mark is applied at load");
+        assert.equal(loaded.state.tsStamps, undefined, "the load re-derives no tsStamps from the ledger clock (#9332)");
 
         // 2b. the cold first compress — the exact call that used to brick
         const foldSrc2 = egressOpLogSource(loaded);
@@ -234,12 +234,13 @@ test("#9332: cold restart — the first compress re-fills stamps from the frozen
             reasoningBlankRids: reasoningBlankRidsFromRefs(delta2.reasoningBlankRefs ?? []),
         });
 
-        // 3a. the load derived no stamp map; the KERNEL re-filled it from bytes
-        assert.equal((loaded.state as { tsStamps?: unknown }).tsStamps, undefined,
-            "the load re-derives no tsStamps from the ledger clock (#9332)");
-        const coldStamps = delta2.state.tsStamps ?? {};
-        assert.equal(coldStamps["r6"], T_KERNEL(6), "a survivor's stamp is its frozen bytes.ts");
-        for (let i = 12; i <= 16; i++) {
+        // #9621: свёртка сохраняет исходные часы, а карту меток заполняет только проход хода.
+        assert.equal(delta2.state.tsStamps, undefined, "the fold does not run the timestamp node");
+        const survivors = new Map(delta2.updated.map(({ id, message }) => [id, message.ts]));
+        const coldTurn = kernel.processTurn({ messages: foldSrc2, state: delta2.state, config, tokenCount: 800, renderTags: "none" });
+        const coldStamps = coldTurn.state.tsStamps ?? {};
+        for (const i of [...survivorNums, 12, 13, 14, 15, 16]) {
+            assert.equal(survivors.get(`r${i}`), T_KERNEL(i), `row r${i} in the fold delta keeps its frozen bytes.ts`);
             assert.equal(coldStamps[`r${i}`], T_KERNEL(i), `row r${i}'s stamp is its frozen bytes.ts`);
         }
 
@@ -251,6 +252,7 @@ test("#9332: cold restart — the first compress re-fills stamps from the frozen
             "every live row keeps its exact frozen bytes (nothing was re-stamped)",
         );
     } finally {
+        dbv.close();
         await store.closeQuietly();
     }
 });

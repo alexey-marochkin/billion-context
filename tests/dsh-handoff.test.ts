@@ -44,6 +44,47 @@ test("DSH: старый журнал и новая контрольная точ
     assert.notEqual(checkpointKey("s2", [checkpoint]), checkpointKey("s", [checkpoint]));
 });
 
+test("DSH: после сжатия только собственный новый якорь Responses разрешает отрезать начало", () => {
+    const tag = (rid: number) => `\x3cbili-anchor rid="${rid}"\x3e\x3c/bili-anchor\x3e`;
+    const marker = (rid: number) => ({ type: "reasoning", id: `rs_bili-anchor_${1700000000000 + rid}`,
+        summary: [{ type: "summary_text", text: tag(rid) }] });
+    const answer = (rid: number) => ({ type: "assistant/message", data: { message: { role: "assistant",
+        content: [{ type: "reasoning", text: tag(rid) }], source: { replayState: { blocks: [
+            { type: "reasoning", thinkingSignature: JSON.stringify(marker(rid)) },
+        ] } } } } });
+    const key = checkpointKey("s", [checkpoint]);
+    const eventAt = (seq: number) => seq === 30 ? { type: "user/message", data: checkpoint } : answer(seq === 20 ? 3675 : 6);
+    const oldSurface = { surface: { nodes: [30, 20] }, eventAt };
+    assert.equal(hasFreshAnchor(oldSurface, key), false);
+    const input = [{ role: "user", content: "checkpoint" }, marker(3652), { role: "assistant", content: "answer" },
+        marker(3675), { type: "function_call_output", call_id: "a", output: "result" }];
+    const first = { input: structuredClone(input) };
+    assert.equal(dropInheritedAnchors(first, true), true);
+    assert.deepEqual(first.input, [input[0], input[2], input[4]]);
+    assert.equal(findLastAnchorIndex(first.input, "responses"), -1);
+    assert.equal(dropInheritedAnchors(first, true), false);
+    assert.equal(hasFreshAnchor({ ...oldSurface, surface: { nodes: [30, 20, 32] } }, key), true);
+    const next = { input: [...input, marker(6), { role: "user", content: "continue" }] };
+    assert.equal(dropInheritedAnchors(next, false), false);
+    assert.equal(findLastAnchorIndex(next.input, "responses"), input.length);
+});
+
+test("DSH: цитаты, настоящие и подписанные reasoning-блоки не удаляются вместе с маркером Bili", () => {
+    const tag = '\x3cbili-anchor rid="3675"\x3e\x3c/bili-anchor\x3e';
+    const marker = { type: "reasoning", id: "rs_bili-anchor_1798505044063", summary: [{ type: "summary_text", text: tag }] };
+    const protectedItems = [{ ...marker, id: "rs_real" }, { ...marker, encrypted_content: "opaque" },
+        { ...marker, signature: "signed" }, { ...marker, summary: [{ type: "summary_text", text: "quote: " + tag }] },
+        { ...marker, summary: [...marker.summary, { type: "summary_text", text: "user data" }] },
+        { ...marker, summary: [{ ...marker.summary[0], signature: "signed" }] },
+        { type: "function_call", arguments: JSON.stringify({ text: tag }) }, { role: "user", content: tag }];
+    const input = structuredClone(protectedItems);
+    assert.equal(dropInheritedAnchors({ input }, true), false);
+    assert.deepEqual(input, protectedItems);
+    const eventAt = (seq: number) => seq === 30 ? { type: "user/message", data: checkpoint } :
+        { type: "assistant/message", data: { message: { content: [{ type: "reasoning", text: `example ${tag}` }] } } };
+    assert.equal(hasFreshAnchor({ surface: { nodes: [30, 32] }, eventAt }, checkpointKey("s", [checkpoint])), false);
+});
+
 test("DSH: на восстановленной поверхности якорь должен быть новее контрольной точки, а не правее неё", () => {
     const tag = '\x3cbili-anchor rid="45"\x3e\x3c/bili-anchor\x3e';
     const key = checkpointKey("s", [checkpoint]);
