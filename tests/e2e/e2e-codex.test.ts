@@ -324,9 +324,8 @@ if (!run && process.env.E2E_CHECK === "1") {
             c.on("exit", () => resolve(o.trim()));
             c.on("error", reject);
         });
-        console.log(`codex: ${v}; dist: ${DIST}; upstream: ${UPSTREAM_URL}`);
+        console.log(`codex: ${v}; dist: ${DIST}; upstream: ${process.env.E2E_UPSTREAM_URL ? "configured" : "loopback"}`);
         const probe = await fetch(`${UPSTREAM_URL}/models`).then((r) => r.status).catch(() => "unreachable");
         console.log(`upstream /models probe: ${probe}`);
     });
 }
-

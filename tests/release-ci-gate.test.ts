@@ -33,6 +33,7 @@ const runs = new Map<string, Run>(); // `${workflow}@${sha}` -> run
 const dispatchLog: string[] = [];
 const dispatchBodies: unknown[] = [];
 const checkedIds: number[] = [];
+let skipped: 'shard' | 'suite' | 'job' | undefined;
 let omitRunId = false;
 const cancelLog: number[] = [];
 const branchHeads = new Map<string, string>(); // ref -> head sha (default "publish")
@@ -44,6 +45,7 @@ function resetState() {
   dispatchLog.length = 0;
   dispatchBodies.length = 0;
   checkedIds.length = 0;
+  skipped = undefined;
   omitRunId = false;
   cancelLog.length = 0;
   branchHeads.clear();
@@ -57,6 +59,24 @@ const mock = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" }).end(
       JSON.stringify({ commit: { sha: branchHeads.get(ref) ?? "publish" } }),
     );
+    return;
+  }
+  const jobsPath = url.pathname.match(/^\/repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)\/jobs$/);
+  if (jobsPath) {
+    const id = Number(jobsPath[1]);
+    const names = id === 101 ? ['plan'] : ['gate', 'e2e'];
+    if (id === 101) {
+      for (const os of ['ubuntu-latest', 'windows-latest']) for (const v of [22, 24]) {
+        names.push(`static-gates (${os}, ${v})`);
+        for (let i = 1; i <= (os === 'ubuntu-latest' ? 6 : 10); i++) names.push(`test (${os}, ${v}, ${i})`);
+      }
+      if (skipped === 'shard') names.pop();
+    }
+    if (id === 108) names.push('opencode-ws');
+    const jobs = names.map(name => ({ name, conclusion: skipped === 'job' && id === 108 && name === 'opencode-ws' ? 'skipped' : 'success',
+      steps: id === 102 && name === 'e2e' ? [{ name: 'Preflight', conclusion: 'success' },
+        { name: 'E2E suite', conclusion: skipped === 'suite' ? 'skipped' : 'success' }] : [] }));
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jobs, total_count: jobs.length }));
     return;
   }
   const pinned = url.pathname.match(/^\/repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)$/);
@@ -444,6 +464,23 @@ test("DevOS: полная матрица и восемь E2E проверяют�
   assert.deepEqual(checkedIds, [101, 102, 103, 104, 105, 106, 107, 108, 109]);
 });
 
+test("DevOS: зелёный статус workflow не заменяет полную матрицу и обязательный E2E", async () => {
+  for (const reason of ['shard', 'suite', 'job'] as const) {
+    resetState();
+    skipped = reason;
+    const result = await gate(['--run-full'], {});
+    assert.equal(result.code, 1, reason);
+    assert.match(result.out, /не выполнен/);
+  }
+});
+
+test("DevOS: список тестов DSH не ссылается на удалённые файлы и проверяет контрольные точки", () => {
+  const workflow = readFileSync(path.resolve(import.meta.dirname, '../.github/workflows/ci-e2e-dsh.yml'), 'utf8');
+  const entries = workflow.split('for f in ')[1].split('; do')[0].replaceAll('\\', '').trim().split(/\s+/);
+  assert.ok(entries.includes('dsh-checkpoint-resume-e2e'));
+  for (const entry of entries) assert.ok(readFileSync(path.join(import.meta.dirname, `${entry}.test.ts`)).length);
+});
+
 test("DevOS: старый зелёный запуск не подменяет ошибку, другой SHA или отсутствие ID", async () => {
   for (const reason of ["failure", "cancelled", "other-sha", "no-id", "moved"]) {
     resetState();
@@ -486,6 +523,7 @@ test("DevOS: только новый тег запускает выпуск из
 test("DevOS: без внешнего Codex релиз завершается ошибкой, обычный запуск может пропустить тест", t => {
   const script = readFileSync(path.resolve(import.meta.dirname, "../.github/workflows/ci-e2e.yml"), "utf8");
   assert.match(script, /REQUIRE_UPSTREAM: \$\{\{ inputs\.require_upstream \}\}/);
+  assert.doesNotMatch(script, /cp -r tmp\/e2e-codex-|path: tmp\/e2e-codex-/, 'не публиковать профиль Codex с конфигурацией endpoint');
   const guard = script.split("- name: Gate on E2E upstream secrets")[1].split("- uses: actions/checkout")[0].split("run: |")[1];
   if (process.platform !== "linux") return t.diagnostic("Выполнение шага Bash проверяется на Linux");
   for (const [required, url, key, status] of [["true", "", "x", 1], ["true", "x", "", 1], ["true", "x", "x", 0], ["false", "", "", 0]] as const) {

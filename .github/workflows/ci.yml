@@ -47,7 +47,7 @@ on:
   workflow_dispatch:
     inputs:
       full:
-        description: "Run the FULL matrix (12 test legs + 4 static legs) instead of the CORE one"
+        description: "Run the FULL matrix (32 test legs + 4 static legs) instead of the CORE one"
         type: boolean
         default: false
 

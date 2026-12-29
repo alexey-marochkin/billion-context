@@ -100,12 +100,16 @@ jobs:
             side-request-isolation \
             fix-1075-side-request \
             dsh-persona-fingerprint \
-            plugin-fork \
+            dsh-checkpoint-resume-e2e \
+            dsh-responses-budget-e2e \
+            dsh-handoff \
+            egress-fork-host-e2e \
             fork-adoption \
-            fork-ccr-adoption \
+            fork-error-paths \
+            issue8061-egress-fork-7table \
             fork-nudge-trigger \
             truncation-fork \
             preflight-fork-estimate; do
             echo "=== tests/$f.test.ts ==="
-            node --import tsx --test "tests/$f.test.ts"
+            node --import ./tests/preload-test-env.mjs --import tsx --test "tests/$f.test.ts"
           done

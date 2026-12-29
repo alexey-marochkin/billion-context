@@ -270,6 +270,50 @@ async function cancelStaleRuns(targetSha) {
 
 const runIds = new Map();
 
+// GitHub возвращает success даже при пропуске всех заданий. Проверяем последнюю
+// попытку того же запуска перед публикацией, а не только общий статус workflow.
+async function verifyReleaseJobs(workflow) {
+  const id = runIds.get(workflow);
+  const jobs = [];
+  for (let page = 1; ; page++) {
+    const res = await api(`/repos/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100&page=${page}`);
+    if (!res.ok) throw new Error(`${workflow} #${id}: HTTP ${res.status} при сверке заданий`);
+    const batch = await res.json();
+    if (!Array.isArray(batch.jobs) || !batch.jobs.length || !Number.isSafeInteger(batch.total_count)) {
+      throw new Error(`${workflow} #${id}: не выполнена сверка заданий`);
+    }
+    jobs.push(...batch.jobs);
+    if (jobs.length >= batch.total_count) break;
+  }
+  const green = new Set(jobs.filter(j => j.conclusion === "success").map(j => j.name));
+  const requireJob = name => {
+    if (!green.has(name)) throw new Error(`${workflow} #${id}: не выполнено задание ${name}`);
+  };
+  if (workflow === "ci.yml") {
+    requireJob("plan");
+    for (const [os, shards] of [["ubuntu-latest", 6], ["windows-latest", 10]]) {
+      for (const node of [22, 24]) {
+        requireJob(`static-gates (${os}, ${node})`);
+        for (let i = 1; i <= shards; i++) requireJob(`test (${os}, ${node}, ${i})`);
+      }
+    }
+    const optional = new Set(["close-object-guard", "model-report-guard", "red-signal"]);
+    for (const job of jobs) if (!optional.has(job.name)) requireJob(job.name);
+    return;
+  }
+  requireJob("gate");
+  const expected = workflow === "ci-e2e-native-opencode.yml" ? 2 : 1;
+  if (green.size !== expected + 1 || jobs.length !== green.size) throw new Error(`${workflow} #${id}: не выполнен полный набор E2E`);
+  if (workflow === "ci-e2e.yml") {
+    const suite = jobs.find(job => job.name === "e2e");
+    for (const name of ["Preflight", "E2E suite"]) {
+      if (!suite?.steps?.some(step => step.name === name && step.conclusion === "success")) {
+        throw new Error(`${workflow} #${id}: не выполнен шаг ${name}`);
+      }
+    }
+  }
+}
+
 // Проверяем ответ по ID из dispatch, в том числе гонку перемещения master между запросами.
 async function dispatchedRun(workflow) {
   const id = runIds.get(workflow);
@@ -451,6 +495,7 @@ async function main() {
     }
     if (required.every((wf) => classify(states[wf]) === "green")) {
       printStates(states);
+      if (runFull) for (const workflow of required) await verifyReleaseJobs(workflow);
       console.log(`full CI gate PASSED — all ${required.length} lanes green at ${targetSha.slice(0, 12)} (attempt ${attempt})`);
       return;
     }
