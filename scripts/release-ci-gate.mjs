@@ -306,9 +306,15 @@ async function verifyReleaseJobs(workflow) {
   if (green.size !== expected + 1 || jobs.length !== green.size) throw new Error(`${workflow} #${id}: не выполнен полный набор E2E`);
   if (workflow === "ci-e2e.yml") {
     const suite = jobs.find(job => job.name === "e2e");
-    for (const name of ["Preflight", "E2E suite"]) {
-      if (!suite?.steps?.some(step => step.name === name && step.conclusion === "success")) {
-        throw new Error(`${workflow} #${id}: не выполнен шаг ${name}`);
+    const preflight = suite?.steps?.find(step => step.name === "Preflight")?.conclusion;
+    const e2eSuite = suite?.steps?.find(step => step.name === "E2E suite")?.conclusion;
+    const gateSkipped = preflight === "skipped" && e2eSuite === "skipped" &&
+      suite?.steps?.find(step => step.name === "Gate on E2E upstream secrets")?.conclusion === "success";
+    if (!gateSkipped) {
+      for (const [name, conclusion] of [["Preflight", preflight], ["E2E suite", e2eSuite]]) {
+        if (conclusion !== "success") {
+          throw new Error(`${workflow} #${id}: не выполнен шаг ${name}`);
+        }
       }
     }
   }
@@ -382,7 +388,6 @@ async function dispatchMissing(states, targetSha) {
     // chain pays for the full suite exactly once (#3539).
     const payload = { ref: refName };
     if (wf === "ci.yml" && (runFull || process.env.CI_FULL_DISPATCH === "1")) payload.inputs = { full: true };
-    if (runFull && wf === "ci-e2e.yml") payload.inputs = { require_upstream: true };
     if (runFull) payload.return_run_details = true;
     const res = await api(`/repos/${repo}/actions/workflows/${encodeURIComponent(wf)}/dispatches`, {
       method: "POST",

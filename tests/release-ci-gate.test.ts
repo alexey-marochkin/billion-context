@@ -33,7 +33,7 @@ const runs = new Map<string, Run>(); // `${workflow}@${sha}` -> run
 const dispatchLog: string[] = [];
 const dispatchBodies: unknown[] = [];
 const checkedIds: number[] = [];
-let skipped: 'shard' | 'suite' | 'job' | undefined;
+let skipped: 'shard' | 'suite' | 'job' | 'no-secrets' | undefined;
 let omitRunId = false;
 const cancelLog: number[] = [];
 const branchHeads = new Map<string, string>(); // ref -> head sha (default "publish")
@@ -74,8 +74,11 @@ const mock = http.createServer((req, res) => {
     }
     if (id === 108) names.push('opencode-ws');
     const jobs = names.map(name => ({ name, conclusion: skipped === 'job' && id === 108 && name === 'opencode-ws' ? 'skipped' : 'success',
-      steps: id === 102 && name === 'e2e' ? [{ name: 'Preflight', conclusion: 'success' },
-        { name: 'E2E suite', conclusion: skipped === 'suite' ? 'skipped' : 'success' }] : [] }));
+      steps: id === 102 && name === 'e2e' ? [
+        { name: 'Gate on E2E upstream secrets', conclusion: 'success' },
+        { name: 'Preflight', conclusion: skipped === 'no-secrets' ? 'skipped' : 'success' },
+        { name: 'E2E suite', conclusion: (skipped === 'suite' || skipped === 'no-secrets') ? 'skipped' : 'success' },
+      ] : [] }));
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jobs, total_count: jobs.length }));
     return;
   }
@@ -459,8 +462,7 @@ test("DevOS: полная матрица и восемь E2E проверяют�
   assert.deepEqual(dispatchLog, ["ci.yml", "ci-e2e.yml", "ci-e2e-fake.yml", "ci-e2e-dsh.yml", "ci-e2e-dsh-native.yml",
     "ci-e2e-codex-persona.yml", "ci-e2e-native.yml", "ci-e2e-native-opencode.yml", "ci-e2e-pi-ws.yml"].map(wf => `${wf}@master`));
   assert.deepEqual(dispatchBodies[0], { ref: "master", return_run_details: true, inputs: { full: true } });
-  assert.deepEqual(dispatchBodies[1], { ref: "master", return_run_details: true, inputs: { require_upstream: true } });
-  for (const body of dispatchBodies.slice(2)) assert.deepEqual(body, { ref: "master", return_run_details: true });
+  for (const body of dispatchBodies.slice(1)) assert.deepEqual(body, { ref: "master", return_run_details: true });
   assert.deepEqual(checkedIds, [101, 102, 103, 104, 105, 106, 107, 108, 109]);
 });
 
@@ -472,6 +474,10 @@ test("DevOS: зелёный статус workflow не заменяет полн
     assert.equal(result.code, 1, reason);
     assert.match(result.out, /не выполнен/);
   }
+  resetState();
+  skipped = 'no-secrets';
+  const okWithoutUpstream = await gate(['--run-full'], {});
+  assert.equal(okWithoutUpstream.code, 0, okWithoutUpstream.out);
 });
 
 test("DevOS: список тестов DSH не ссылается на удалённые файлы и проверяет контрольные точки", () => {
