@@ -1051,6 +1051,10 @@ export function buildFoldDeltaOps(args: {
         const prevRow = resolvePrevRow(upd.id);
         const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
         if (!egressContentEq(prevRow, row.bytes)) {
+            // Старый журнал сохранял исходный формат провайдера. Если без временного номера
+            // восстановлены в точности прежние байты той же строки, свёртка не должна её мигрировать.
+            if (upd.id === upd.message.id && upd.message.ledgerSeq === prevRow.rid &&
+                JSON.stringify({ ...upd.message, ledgerSeq: undefined }) === prevRow.bytes) continue;
             const u: UpdateOp = { type: "U", rid: prevRow.rid as number, bytes: row.bytes };
             if (row.role !== undefined) u.role = row.role;
             ops.push(u);

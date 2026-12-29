@@ -548,6 +548,27 @@ test("#9362: the fold declares EVERY reasoning rid it carries — a reasoning U 
     }
 });
 
+test("Повторная свёртка: неизменённая старая строка Responses не требует перезаписи", () => {
+    const raw = { id: "r5", role: "user", contentType: "text", text: "original",
+        rawResponsesItem: { type: "message", role: "user", content: "original" }, ts: 100 };
+    const bytes = JSON.stringify(raw);
+    const prev = [{ rid: 5, msgid: "", type: "text", role: "user", tokens: 2, bytes }];
+    const message = { ...raw, ledgerSeq: 5 };
+    const args = { sessionId: "previous-format", prev, foldSrc: [message], deletedIds: [], inserted: [], ridHighWater: 5 };
+    const store: EgressOpLogStore = {
+        egressStateView: () => prev, egressStateMaxSeq: () => 1,
+        egressAppendTurn: () => assert.fail("Отклонённое изменение не должно дойти до записи"),
+    };
+    assert.deepEqual(buildFoldDeltaOps({ ...args, updated: [{ id: "r5", message: structuredClone(message) }] }), []);
+    for (const change of [{ text: "edited" }, { role: "assistant" }, { ts: 101 }, { ledgerSeq: 6 },
+        { rawResponsesItem: { ...raw.rawResponsesItem, content: "changed" } }]) {
+        const updated = [{ id: "r5", message: { ...message, ...change } }];
+        assert.throws(() => recordEgressFoldDelta({ ...args, updated, store, nowMs: 200, systemText: undefined }),
+            (err: unknown) => err instanceof EgressInvariantFaultError && /unauthorized update on ledger row rid 5/.test(err.message));
+    }
+    assert.equal(prev[0]!.bytes, bytes);
+});
+
 test("#9362 negative: the complete reasoning declaration does NOT exempt non-reasoning drift — the fold U-gate stays armed", { timeout: 60_000 }, () => {
     const { st, sid, SYSTEM, config, foldSrc, foldState, fold } = setup("reasoning");
     const delta = fold;
