@@ -46,7 +46,7 @@ import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
 import { CONVERTERS } from "./lane-converters.js";
-import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, establishedSystemFor, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, rejectUnreadableEgress, resolveEgressAuthority, stampEgressRids, egressSwapConsume, establishedSystemFor, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
@@ -185,7 +185,15 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // retired).
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
-            incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
+            const st = getStore().egressOpLogStore();
+            try {
+                incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st, sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
+            } catch (err) {
+                // Ошибка якоря или продолжение без истории не доказывают порчу хранилища.
+                if (err instanceof EgressStateCorruptError && st && egressAuthorityArmed({ sideRequest: isTitleGen, internalFallback })
+                    && st.egressStateMaxSeq(sessionId) > 0) rejectUnreadableEgress(session, log);
+                throw err;
+            }
             if (incrView === undefined) {
                 // internalFallback lane (#8991): the payload is not the session
                 // conversation, so the incremental view does not apply — the

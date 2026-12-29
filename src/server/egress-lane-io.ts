@@ -352,6 +352,13 @@ function buildEgressIdentityInput(session: Session): EgressIdentityInput {
     };
 }
 
+// Одинаковая блокировка при недоступности журнала до и после сборки повтора (#7574).
+export function rejectUnreadableEgress(session: Session, log: LaneLog): never {
+    log("error", `[${session.id}] egress-authority: no healthy flow point — refusing to run on client bytes (ruling 7439-5); latching egressFlowUnreadable, session-level recovery required`);
+    session.metadata["egressFlowUnreadable"] = true;
+    throw new EgressAuthorityRejectError(`egress-authority: session ${session.id} has no healthy op-log point (details in the server log)`);
+}
+
 /** The single authority decision (ruling 7439-5): latch, recover,
  * hard-fail, classify (bootstrap / swapped / legacy). Lane-neutral —
  * OpenAI feeds the result as kernel input, the post-kernel lanes as the
@@ -402,9 +409,7 @@ export function resolveEgressAuthority(args: {
             log("error", `[${sessionId}] egress: the op log is damaged — turn not recorded (the log is not this session's authority; POST /__bili/egress/reset { sessionId } drops it)`);
             return { base: [], baseSeq: 0, bootstrapping: false, swappedCore: null, recordCore: null };
         }
-        log("error", `[${sessionId}] egress-authority: no healthy flow point — refusing to run on client bytes (ruling 7439-5); latching egressFlowUnreadable, session-level recovery required`);
-        session.metadata["egressFlowUnreadable"] = true;
-        throw new EgressAuthorityRejectError(`egress-authority: session ${sessionId} has no healthy op-log point (details in the server log)`);
+        rejectUnreadableEgress(session, log);
     }
     // Ruling 7439: from this turn the op log is the content source of
     // truth for the session, so the unified-storage verifier must not

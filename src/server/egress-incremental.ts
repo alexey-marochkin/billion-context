@@ -1152,7 +1152,7 @@ export function assembleIncrementalView(opts: {
         view = st.egressStateView(sessionId);
     } catch (err) {
         // #9130 ruling: the full-table-load assertion keeps its identity — no conversion.
-        if (err instanceof EgressFullTableLoadError) throw err;
+        if (err instanceof EgressFullTableLoadError || err instanceof EgressStateCorruptError) throw err;
         log("error", "[incr] egress state view failed — hard fail");
         throw new IncrementalResendError(`incremental resend: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1482,7 +1482,7 @@ function assembleBootstrapView(opts: {
         view = st.egressStateView(sessionId);
     } catch (err) {
         // #9130 ruling: the full-table-load assertion keeps its identity — no conversion.
-        if (err instanceof EgressFullTableLoadError) throw err;
+        if (err instanceof EgressFullTableLoadError || err instanceof EgressStateCorruptError) throw err;
         log("error", "[incr] egress state view failed — hard fail");
         throw new IncrementalResendError(`incremental bootstrap: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1603,7 +1603,7 @@ export function tryAssembleIncrView(opts: {
         ledgerEmpty = st.egressStateView(sessionId).length === 0;
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
-        if (err instanceof EgressFullTableLoadError) throw err;
+        if (err instanceof EgressFullTableLoadError || err instanceof EgressStateCorruptError) throw err;
         ledgerEmpty = undefined;
     }
     if (ledgerEmpty === true) {

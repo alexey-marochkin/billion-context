@@ -224,19 +224,17 @@ test("the record ladder forwards reanchor: an armed create turn retires divergin
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"]);
     // turn 2: the client re-anchors (create) with a structurally diverged
     // view — "b" is gone with no fold carrier, no suffix run, no flank.
-    // #8908 (D-gate retired, normal path = per-row rid upsert): a diverging
-    // create WITHOUT the reanchor exemption no longer faults — the upsert path
-    // emits no D, so the diverging row simply persists and nothing is recorded.
-    // (The pre-#8908 armed D gate used to fire here; that gate is gone by
-    // design — "client-trimmed/diverged history is no longer actively
-    // intercepted".) The reanchor passthrough is still what makes a create
-    // converge.
-    const diverged = resolveEgressAuthority({ session, st, sessionId: "s", core: [M("a", "1"), M("c", "3")], log: quiet, armed: true });
-    recordOutcome(st, "s", diverged, quiet, { armed: true });
-    assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"],
-        "without the reanchor exemption a diverging create is a no-op upsert — no D, no fault, the diverging row persists");
-    // With the passthrough: the create turn converges — the diverging row
-    // retires by diff, the flow advances, the session serves the new view.
-    recordOutcome(st, "s", diverged, quiet, { armed: true, reanchor: true });
+    const fresh = [M("a", "1"), M("c", "3")];
+    const diverged = resolveEgressAuthority({ session, st, sessionId: "s", core: fresh, log: quiet, armed: true });
+    const before = structuredClone(st.rows);
+    // #9590: полная запись уже принятых rid запрещена даже при совпадении байтов.
+    for (const reanchor of [false, true]) {
+        assert.throws(() => recordOutcome(st, "s", diverged, quiet, { armed: true, reanchor }),
+            (err: unknown) => err instanceof EgressInvariantFaultError && /full-duplicate write/.test(err.message));
+        assert.deepEqual(st.rows, before);
+    }
+    // Настоящий create получает исходные сообщения без присвоенных сервером rid.
+    recordOutcome(st, "s", { ...diverged, recordCore: fresh }, quiet, { armed: true, reanchor: true });
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "c"], "the diverging row retired (create = the client's fresh truth)");
+    assert.deepEqual(st.rows.map(r => r.rid), [0, 4, 5]);
 });

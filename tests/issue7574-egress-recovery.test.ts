@@ -35,7 +35,7 @@ function listen(server: http.Server): Promise<void> {
 const msg = (role: "user" | "assistant", i: number) =>
     ({ role, content: `${role}-message-${i} ${"x".repeat(64)}-${i}` });
 
-test("#7574 a damaged op log costs the turn on the plugin (authority) lane; the record-only plain lane keeps flowing; the operator can reset it", async () => {
+test("#7574: отказ чтения журнала останавливает обычный и плагинный запросы до штатного сброса", async () => {
     const dir = mkdtempSync(join(tmpdir(), "egress-recovery-7574-"));
     test.after(() => rmSync(dir, { recursive: true, force: true }));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
@@ -152,10 +152,15 @@ test("#7574 a damaged op log costs the turn on the plugin (authority) lane; the 
         assert.equal(a1.status, 200, `plain anthropic turn (got ${a1.status}: ${a1.text.slice(0, 200)})`);
         await settle("an-plain");
         assert.ok(flowRows("an-plain") >= 1, "the plain turn was recorded");
+        const invalidResend = await postAnthropic("an-plain", [msg("user", 0), msg("user", 2)]);
+        assert.equal(invalidResend.status, 500);
+        assert.match(invalidResend.text, /egress_incremental_failed/);
+        assert.deepEqual((await admin("GET", "/__bili/egress/latches")).json.latched, [], "неверный повтор не повреждает журнал");
         await corrupt("an-plain");
         logs.length = 0;
         const a2 = await postAnthropic("an-plain", [msg("user", 0), msg("assistant", 1), msg("user", 2)]);
-        assert.notEqual(a2.status, 200, `the plain turn on a damaged log is cost too — the proxy lane is an authority lane again (#8964) (got ${a2.status}: ${a2.text.slice(0, 200)})`);
+        assert.equal(a2.status, 500);
+        assert.match(a2.text, /egress_flow_unreadable/);
         const list0 = await admin("GET", "/__bili/egress/latches");
         assert.equal(list0.status, 200);
         assert.deepEqual(list0.json.latched.map((l: { sessionId: string }) => l.sessionId), ["an-plain"], "the plain session latches like the plugin lane");
@@ -183,7 +188,8 @@ test("#7574 a damaged op log costs the turn on the plugin (authority) lane; the 
         await corrupt("conv-latched");
         logs.length = 0;
         const p2 = await post("conv-latched", [...seed, msg("user", 3)]);
-        assert.notEqual(p2.status, 200, `the pinned turn on a damaged log fails (got ${p2.status})`);
+        assert.equal(p2.status, 500);
+        assert.match(p2.text, /egress_flow_unreadable/);
         assert.ok(logs.some((l) => l.includes("conv-latched") && l.includes("refusing to run on client bytes")), "and says why");
         const list1 = await admin("GET", "/__bili/egress/latches");
         assert.equal(list1.status, 200);
