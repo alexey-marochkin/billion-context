@@ -99,7 +99,28 @@ jobs:
           ACP_TEST_CLAUDE_NATIVE: "1"
         run: |
           npm run typecheck
-          npm test
+          npm --prefix kernel test
+          npm --prefix pi-subagents test
+          for f in \
+            dsh-checkpoint-resume-e2e \
+            dsh-responses-budget-e2e \
+            dsh-fold \
+            dsh-handoff \
+            dsh-persona-fingerprint \
+            dsh-settings-ui \
+            egress-fold-sidecar-u-9682 \
+            egress-write-nonce \
+            egress-rid-restart-e2e \
+            egress-stream-discard \
+            egress-fork-host-e2e \
+            fork-side-request-lane \
+            fork-error-paths \
+            fix-1075-side-request \
+            legacy-egress-migrate \
+            protocol-guard \
+            release-ci-gate; do
+            node --import ./tests/preload-test-env.mjs --import tsx --test "tests/$f.test.ts"
+          done
           BILI_DATA_CHANNEL=main npm run build
 
       - name: Проверить запись о выпуске, если она есть

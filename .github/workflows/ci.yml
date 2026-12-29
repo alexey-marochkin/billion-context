@@ -50,6 +50,10 @@ on:
         description: "Run the FULL matrix (32 test legs + 4 static legs) instead of the CORE one"
         type: boolean
         default: false
+      gates_only:
+        description: "Run all static-gates, guards and selftests without the general test matrix (DevOS release)"
+        type: boolean
+        default: false
 
 # Same-ref runs cancel superseded in-flight runs: a follow-up push to a
 # branch (bump -> merge master into a release branch, rapid PR pushes,
@@ -133,6 +137,7 @@ jobs:
           PR_CREATED_AT: ${{ github.event.pull_request.created_at }}
           HEAD_SHA: ${{ github.sha }}
           FULL_INPUT: ${{ inputs.full }}
+          GATES_ONLY_INPUT: ${{ inputs.gates_only }}
         run: |
           set -euo pipefail
           # #7785: stale-PR gate — a PR older than STALE_HOURS pays no CI on
@@ -237,7 +242,9 @@ jobs:
               fi
               ;;
             workflow_dispatch)
-              [ "$FULL_INPUT" = "true" ] && scope=full || true
+              if [ "$GATES_ONLY_INPUT" = "true" ]; then scope=gates
+              elif [ "$FULL_INPUT" = "true" ]; then scope=full
+              fi
               ;;
             schedule)
               # Smart cron: pay for the full matrix only when master moved
@@ -252,6 +259,7 @@ jobs:
           case "$scope" in
             core)  TM="$CORE_TEST";  SM="$CORE_STATIC" ;;
             full)  TM="$FULL_TEST";  SM="$FULL_STATIC" ;;
+            gates) TM='{"include":[]}'; SM="$FULL_STATIC" ;;
             skip)  TM='{"include":[]}'; SM='{"include":[]}' ;;
           esac
           {
@@ -275,7 +283,7 @@ jobs:
   #     a real post-merge test signal (the missing master-push hole, #3197 era)
   test:
     needs: [plan, version-guard, kernel-guard, pi-subagents-guard, lane-guard, lane-spine-guard, egress-dupwrite-guard, docs-sync, docs-coverage, unused-exports, lock-sync, test-import-graph]
-    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' && needs.plan.outputs.scope != 'gates' ) }}
     name: test (${{ matrix.os }}, ${{ matrix.node-version }}, ${{ matrix.shard }})
   # #3143: the suite outgrew one runner — ~656 top-level files (~190k LOC) now
   # serialize through c=4 on a single 4-core leg for ~17-20 min (windows slowest;

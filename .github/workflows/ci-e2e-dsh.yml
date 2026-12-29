@@ -102,7 +102,15 @@ jobs:
             dsh-persona-fingerprint \
             dsh-checkpoint-resume-e2e \
             dsh-responses-budget-e2e \
+            dsh-fold \
             dsh-handoff \
+            egress-fold-sidecar-u-9682 \
+            egress-write-nonce \
+            egress-rid-restart-e2e \
+            egress-stream-discard \
+            legacy-egress-migrate \
+            protocol-guard \
+            release-ci-gate \
             egress-fork-host-e2e \
             fork-adoption \
             fork-error-paths \

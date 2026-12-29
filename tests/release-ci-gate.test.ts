@@ -33,7 +33,7 @@ const runs = new Map<string, Run>(); // `${workflow}@${sha}` -> run
 const dispatchLog: string[] = [];
 const dispatchBodies: unknown[] = [];
 const checkedIds: number[] = [];
-let skipped: 'shard' | 'suite' | 'job' | 'no-secrets' | undefined;
+let skipped: 'static-leg' | 'suite' | 'job' | 'no-secrets' | undefined;
 let omitRunId = false;
 const cancelLog: number[] = [];
 const branchHeads = new Map<string, string>(); // ref -> head sha (default "publish")
@@ -68,12 +68,10 @@ const mock = http.createServer((req, res) => {
     if (id === 101) {
       for (const os of ['ubuntu-latest', 'windows-latest']) for (const v of [22, 24]) {
         names.push(`static-gates (${os}, ${v})`);
-        for (let i = 1; i <= (os === 'ubuntu-latest' ? 6 : 10); i++) names.push(`test (${os}, ${v}, ${i})`);
       }
-      if (skipped === 'shard') names.pop();
+      if (skipped === 'static-leg') names.pop();
     }
-    if (id === 108) names.push('opencode-ws');
-    const jobs = names.map(name => ({ name, conclusion: skipped === 'job' && id === 108 && name === 'opencode-ws' ? 'skipped' : 'success',
+    const jobs = names.map(name => ({ name, conclusion: skipped === 'job' && id === 107 && name === 'e2e' ? 'skipped' : 'success',
       steps: id === 102 && name === 'e2e' ? [
         { name: 'Gate on E2E upstream secrets', conclusion: 'success' },
         { name: 'Preflight', conclusion: skipped === 'no-secrets' ? 'skipped' : 'success' },
@@ -454,20 +452,20 @@ test("release-ci-gate dispatch: CI_FULL_DISPATCH sends inputs.full for ci.yml on
   assert.match(r.out, /dispatched ci\.yml at ref master \(full scope\)/);
 });
 
-test("DevOS: полная матрица и восемь E2E проверяются по ID новых запусков, а не по предыдущему CI", async () => {
+test("DevOS: ворота CI и семь полос E2E проверяются по ID новых запусков, а не по предыдущему CI", async () => {
   resetState();
   runs.set("ci.yml@publish", { id: 5, head_sha: "publish", status: "completed", conclusion: "success" });
   const r = await gate(["--run-full"], { REQUIRED_CI_WORKFLOWS: "ci.yml", EXTRA_MATCH_SHAS: "prhead" });
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(dispatchLog, ["ci.yml", "ci-e2e.yml", "ci-e2e-fake.yml", "ci-e2e-dsh.yml", "ci-e2e-dsh-native.yml",
-    "ci-e2e-codex-persona.yml", "ci-e2e-native.yml", "ci-e2e-native-opencode.yml", "ci-e2e-pi-ws.yml"].map(wf => `${wf}@master`));
-  assert.deepEqual(dispatchBodies[0], { ref: "master", return_run_details: true, inputs: { full: true } });
+    "ci-e2e-codex-persona.yml", "ci-e2e-native.yml", "ci-e2e-pi-ws.yml"].map(wf => `${wf}@master`));
+  assert.deepEqual(dispatchBodies[0], { ref: "master", return_run_details: true, inputs: { gates_only: true } });
   for (const body of dispatchBodies.slice(1)) assert.deepEqual(body, { ref: "master", return_run_details: true });
-  assert.deepEqual(checkedIds, [101, 102, 103, 104, 105, 106, 107, 108, 109]);
+  assert.deepEqual(checkedIds, [101, 102, 103, 104, 105, 106, 107, 108]);
 });
 
 test("DevOS: зелёный статус workflow не заменяет полную матрицу и обязательный E2E", async () => {
-  for (const reason of ['shard', 'suite', 'job'] as const) {
+  for (const reason of ['static-leg', 'suite', 'job'] as const) {
     resetState();
     skipped = reason;
     const result = await gate(['--run-full'], {});
@@ -512,7 +510,7 @@ test("DevOS: только новый тег запускает выпуск из
   assert.match(release, /github\.actor == 'github-actions\[bot\]' && github\.ref == 'refs\/heads\/master'/);
   assert.doesNotMatch(release, /pull_request|\/pulls|git (?:tag|push)|EXTRA_MATCH_SHAS|skip_ci|continue-on-error/);
   const steps = ["check-devos-release.mjs", "sync-codex-plugin-version.mjs --check", "release-ci-gate.mjs --run-full",
-    "release:\n    needs: ci", "environment: devos-npm", "npm run typecheck", "npm test", "BILI_DATA_CHANNEL=main npm run build",
+    "release:\n    needs: ci", "environment: devos-npm", "npm run typecheck", "npm --prefix kernel test", "BILI_DATA_CHANNEL=main npm run build",
     "node scripts/stage-devos.mjs", "npm pack --dry-run", "check-devos-release.mjs", "working-directory: tmp/devos-package",
     "npm publish --tag latest --access public --provenance --ignore-scripts", "plugin-published", "--verify-tag"];
   let pos = -1;

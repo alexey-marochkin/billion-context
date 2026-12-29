@@ -328,6 +328,11 @@ function egressRecordBytesContentEq(a: string, b: string): boolean {
     const normalize = (rec: Record<string, unknown>): Record<string, unknown> => {
         const out = { ...rec };
         omitWriteNonce(out);
+        // #9682: kernel re-renders of surviving fold carriers also differ from
+        // booked bytes in volatile server-managed sidecars (same set as #9271).
+        delete out.wireIndex;
+        delete out.ts;
+        delete out.ledgerSeq;
         const t = out.text;
         if (typeof t === "string") out.text = egressStripLeadingTagText(t);
         return out;
