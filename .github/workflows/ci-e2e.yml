@@ -9,6 +9,10 @@ on:
     # three-layer CI: 30-min smart cron — gate skips when master HEAD is unchanged since the last green scheduled run
   workflow_dispatch:
     inputs:
+      require_upstream:
+        description: Не пропускать внешний тест Codex при выпуске DevOS
+        type: boolean
+        default: false
       forge:
         description: "run forge phase (needs BILI_CODEX_COMPACT support in master)"
         type: boolean
@@ -101,10 +105,15 @@ jobs:
       # the maintainer dispatches manually for fork contributions.
       - name: Gate on E2E upstream secrets
         env:
+          REQUIRE_UPSTREAM: ${{ inputs.require_upstream }}
           E2E_UPSTREAM_URL: ${{ secrets.E2E_UPSTREAM_URL }}
           E2E_UPSTREAM_KEY: ${{ secrets.E2E_UPSTREAM_KEY }}
         run: |
           if [ -z "$E2E_UPSTREAM_URL" ] || [ -z "$E2E_UPSTREAM_KEY" ]; then
+            if [ "$REQUIRE_UPSTREAM" = true ]; then
+              echo '::error::Для выпуска нужны E2E_UPSTREAM_URL и E2E_UPSTREAM_KEY в GitHub Actions.'
+              exit 1
+            fi
             echo "::notice::E2E_UPSTREAM_URL / E2E_UPSTREAM_KEY unavailable for this event — skipping the real-client e2e run."
             echo "E2E_SKIP=1" >> "$GITHUB_ENV"
           fi

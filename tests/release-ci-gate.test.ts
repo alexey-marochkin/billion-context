@@ -14,8 +14,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import { spawn } from "node:child_process";
-import { readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 const SCRIPT = path.resolve(import.meta.dirname, "../scripts/release-ci-gate.mjs");
@@ -31,6 +32,8 @@ type Run = {
 const runs = new Map<string, Run>(); // `${workflow}@${sha}` -> run
 const dispatchLog: string[] = [];
 const dispatchBodies: unknown[] = [];
+const checkedIds: number[] = [];
+let omitRunId = false;
 const cancelLog: number[] = [];
 const branchHeads = new Map<string, string>(); // ref -> head sha (default "publish")
 const failDispatch = new Set<string>();
@@ -40,6 +43,8 @@ function resetState() {
   runs.clear();
   dispatchLog.length = 0;
   dispatchBodies.length = 0;
+  checkedIds.length = 0;
+  omitRunId = false;
   cancelLog.length = 0;
   branchHeads.clear();
 }
@@ -52,6 +57,17 @@ const mock = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" }).end(
       JSON.stringify({ commit: { sha: branchHeads.get(ref) ?? "publish" } }),
     );
+    return;
+  }
+  const pinned = url.pathname.match(/^\/repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)$/);
+  if (pinned) {
+    const id = Number(pinned[1]);
+    checkedIds.push(id);
+    const wf = dispatchLog[id - 101]?.split("@")[0];
+    const run = runs.get(`${wf}@fresh`) ?? { head_sha: "publish", status: "completed", conclusion: "success" };
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+      id, event: "workflow_dispatch", head_branch: "master", path: `.github/workflows/${wf}`, ...run,
+    }));
     return;
   }
   const cx = url.pathname.match(/^\/repos\/[^/]+\/[^/]+\/actions\/runs\/(\d+)\/cancel$/);
@@ -77,6 +93,10 @@ const mock = http.createServer((req, res) => {
       const parsed = JSON.parse(body);
       dispatchLog.push(`${wf}@${parsed.ref}`);
       dispatchBodies.push(parsed);
+      if (parsed.return_run_details && !omitRunId) {
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ workflow_run_id: 100 + dispatchLog.length }));
+        return;
+      }
       res.writeHead(204).end();
     });
     return;
@@ -409,6 +429,111 @@ test("release-ci-gate dispatch: CI_FULL_DISPATCH sends inputs.full for ci.yml on
   assert.equal(r.code, 0, r.out);
   assert.deepEqual(dispatchBodies, [{ ref: "master", inputs: { full: true } }]);
   assert.match(r.out, /dispatched ci\.yml at ref master \(full scope\)/);
+});
+
+test("DevOS: полная матрица и восемь E2E проверяются по ID новых запусков, а не по предыдущему CI", async () => {
+  resetState();
+  runs.set("ci.yml@publish", { id: 5, head_sha: "publish", status: "completed", conclusion: "success" });
+  const r = await gate(["--run-full"], { REQUIRED_CI_WORKFLOWS: "ci.yml", EXTRA_MATCH_SHAS: "prhead" });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(dispatchLog, ["ci.yml", "ci-e2e.yml", "ci-e2e-fake.yml", "ci-e2e-dsh.yml", "ci-e2e-dsh-native.yml",
+    "ci-e2e-codex-persona.yml", "ci-e2e-native.yml", "ci-e2e-native-opencode.yml", "ci-e2e-pi-ws.yml"].map(wf => `${wf}@master`));
+  assert.deepEqual(dispatchBodies[0], { ref: "master", return_run_details: true, inputs: { full: true } });
+  assert.deepEqual(dispatchBodies[1], { ref: "master", return_run_details: true, inputs: { require_upstream: true } });
+  for (const body of dispatchBodies.slice(2)) assert.deepEqual(body, { ref: "master", return_run_details: true });
+  assert.deepEqual(checkedIds, [101, 102, 103, 104, 105, 106, 107, 108, 109]);
+});
+
+test("DevOS: старый зелёный запуск не подменяет ошибку, другой SHA или отсутствие ID", async () => {
+  for (const reason of ["failure", "cancelled", "other-sha", "no-id", "moved"]) {
+    resetState();
+    runs.set("ci.yml@publish", { id: 5, head_sha: "publish", status: "completed", conclusion: "success" });
+    runs.set("ci.yml@fresh", { id: 101, head_sha: reason === "other-sha" ? "other" : "publish", status: "completed",
+      conclusion: reason === "failure" || reason === "cancelled" ? reason : "success" });
+    omitRunId = reason === "no-id";
+    if (reason === "moved") branchHeads.set("master", "other");
+    const r = await gate(["--run-full"], { CI_GATE_TIMEOUT_MIN: "0.01", CI_GATE_POLL_SEC: "0.1" });
+    assert.equal(r.code, 1, `${reason}: ${r.out}`);
+    if (reason === "moved") assert.deepEqual(dispatchLog, []);
+    else if (reason === "no-id") assert.match(r.out, /workflow_run_id/);
+    else assert.ok(checkedIds.includes(101), r.out);
+  }
+});
+
+test("DevOS: только новый тег запускает выпуск из master, без PR и пропуска проверок", () => {
+  const workflows = path.resolve(import.meta.dirname, "../.github/workflows");
+  const release = readFileSync(path.join(workflows, "release.yml"), "utf8").replaceAll("\r\n", "\n");
+  assert.match(release, /push:\n    tags: \['devos-v\*'\]/);
+  assert.match(release, /github\.event\.created && !github\.event\.deleted && !github\.event\.forced/);
+  assert.match(release, /gh workflow run release\.yml .*--ref master/);
+  assert.match(release, /github\.actor == 'github-actions\[bot\]' && github\.ref == 'refs\/heads\/master'/);
+  assert.doesNotMatch(release, /pull_request|\/pulls|git (?:tag|push)|EXTRA_MATCH_SHAS|skip_ci|continue-on-error/);
+  const steps = ["check-devos-release.mjs", "sync-codex-plugin-version.mjs --check", "release-ci-gate.mjs --run-full",
+    "release:\n    needs: ci", "environment: devos-npm", "npm run typecheck", "npm test", "BILI_DATA_CHANNEL=main npm run build",
+    "node scripts/stage-devos.mjs", "npm pack --dry-run", "check-devos-release.mjs", "working-directory: tmp/devos-package",
+    "npm publish --tag latest --access public --provenance --ignore-scripts", "plugin-published", "--verify-tag"];
+  let pos = -1;
+  for (const step of steps) {
+    pos = release.indexOf(step, pos + 1);
+    assert.ok(pos >= 0, `Нет обязательного шага или нарушён порядок: ${step}`);
+  }
+  for (const name of ["release-manual", "release-bugfix", "release-kernel", "release-notes", "advisories", "dist-tag-cleanup", "blog-discussions"]) {
+    const body = readFileSync(path.join(workflows, `${name}.yml`), "utf8");
+    assert.match(body, /^    if: .*github\.repository == 'ranxianglei\/billion-context'/m, name);
+  }
+});
+
+test("DevOS: без внешнего Codex релиз завершается ошибкой, обычный запуск может пропустить тест", t => {
+  const script = readFileSync(path.resolve(import.meta.dirname, "../.github/workflows/ci-e2e.yml"), "utf8");
+  assert.match(script, /REQUIRE_UPSTREAM: \$\{\{ inputs\.require_upstream \}\}/);
+  const guard = script.split("- name: Gate on E2E upstream secrets")[1].split("- uses: actions/checkout")[0].split("run: |")[1];
+  if (process.platform !== "linux") return t.diagnostic("Выполнение шага Bash проверяется на Linux");
+  for (const [required, url, key, status] of [["true", "", "x", 1], ["true", "x", "", 1], ["true", "x", "x", 0], ["false", "", "", 0]] as const) {
+    const r = spawnSync("bash", ["-e", "-c", guard], { env: { PATH: process.env.PATH, GITHUB_ENV: "/dev/null",
+      E2E_UPSTREAM_URL: url, E2E_UPSTREAM_KEY: key, REQUIRE_UPSTREAM: required } });
+    assert.equal(r.status, status, r.stderr.toString());
+  }
+});
+
+test("DevOS: версия, тег, событие, HEAD и удалённый master должны совпадать", t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "devos-release-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Все ссылки и коммиты теста живут в отдельном локальном репозитории без сети.
+  const git = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "master");
+  git("config", "user.name", "CI");
+  git("config", "user.email", "ci@example.invalid");
+  git("config", "commit.gpgSign", "false");
+  git("config", "tag.gpgSign", "false");
+  git("remote", "add", "origin", ".");
+  writeFileSync(path.join(dir, "package.json"), JSON.stringify({ version: "1.2.3" }));
+  git("add", "package.json");
+  git("commit", "-qm", "candidate");
+  const sha = git("rev-parse", "HEAD");
+  const tag = "devos-v1.2.3";
+  // Повторяем вызов из workflow с подменой только проверяемых полей.
+  const check = (env: Record<string, string> = {}) => spawnSync(process.execPath, [path.join(path.dirname(SCRIPT), "check-devos-release.mjs")], {
+    cwd: dir, encoding: "utf8", env: { ...process.env, GITHUB_REF: "refs/heads/master", GITHUB_SHA: sha, RELEASE_SHA: sha, RELEASE_TAG: tag, ...env },
+  });
+  assert.equal(check().status, 1, "отсутствующий тег");
+  git("tag", tag);
+  const ok = check();
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout.trim(), "version=1.2.3");
+  git("tag", "-a", "-f", tag, "-m", "annotated");
+  assert.equal(check().status, 0, "аннотированный тег указывает на тот же коммит");
+  for (const other of ["devos-v1.2.4", "v1.2.3", "devos-v1.2.3-rc.1", "devos-v0.0.1"]) {
+    git("tag", other);
+    assert.equal(check({ RELEASE_TAG: other }).status, 1, other);
+  }
+  assert.equal(check({ GITHUB_REF: "refs/heads/develop" }).status, 1);
+  assert.equal(check({ RELEASE_SHA: "0".repeat(40) }).status, 1);
+  assert.equal(check({ GITHUB_SHA: "0".repeat(40) }).status, 1);
+  git("commit", "--allow-empty", "-qm", "next");
+  const next = git("rev-parse", "HEAD");
+  assert.equal(check({ GITHUB_SHA: next, RELEASE_SHA: next }).status, 1, "тег на другом коммите");
+  git("checkout", "-q", "--detach", sha);
+  assert.equal(check().status, 1, "master уже переместился");
 });
 
 let port = 0;

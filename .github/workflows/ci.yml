@@ -11,7 +11,7 @@ name: CI
 # the unmarked final commit.
 
 on:
-  # Релиз проверяется по PR, а не повторно при каждом push в ту же ветку.
+  # Выпуск DevOS запрашивает полную матрицу через workflow_dispatch на master.
   push:
     branches: ["bugfix-release/**", "bugfix-v*", bugfix]
   pull_request:

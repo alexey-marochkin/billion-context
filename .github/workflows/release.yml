@@ -2,157 +2,108 @@ name: Release
 
 on:
   push:
-    branches: [master]
+    tags: ['devos-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Тег DevOS
+        required: true
+        type: string
+      sha:
+        description: Коммит события создания тега
+        required: true
+        type: string
 
-# 2026-10-31 queue-starvation incident: every master merge triggered a Release run;
-# a busy day stacked eight of them and, once runner capacity returned, they all
-# started CONCURRENTLY, burning ~8x slots while each mostly no-ops ("not a release
-# merge" check). Grouping serializes them — a queued no-op costs ~2 min.
-# cancel-in-progress stays FALSE deliberately: two real back-to-back releases must
-# publish in order; cancelling a publishing run mid-tag / mid-npm-publish would
-# strand its version (#3071 discipline).
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
+  # Окружение devos-npm разрешает только master. Не исполняем код тега и не выдаём ему секреты публикации.
+  request:
+    if: >-
+      github.repository == 'alexey-marochkin/billion-context' && github.event_name == 'push' &&
+      github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Запустить выпуск на текущем master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^devos-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/master" --jq .commit.sha)" = "$GITHUB_SHA"
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref master \
+            -f tag="$GITHUB_REF_NAME" -f sha="$GITHUB_SHA"
+
+  ci:
+    if: >-
+      github.repository == 'alexey-marochkin/billion-context' && github.event_name == 'workflow_dispatch' &&
+      github.actor == 'github-actions[bot]' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    permissions:
+      contents: read
+      actions: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_SHA: ${{ inputs.sha }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Сверить версию, тег и master
+        id: version
+        run: node scripts/check-devos-release.mjs >> "$GITHUB_OUTPUT"
+      - name: Проверить версии манифестов
+        run: node scripts/sync-codex-plugin-version.mjs --check
+      - name: Запустить полную матрицу и восемь проверок E2E и дождаться результатов
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/release-ci-gate.mjs --run-full
+
   release:
-    if: github.repository == 'alexey-marochkin/billion-context'
+    needs: ci
     runs-on: ubuntu-latest
     environment: devos-npm
     timeout-minutes: 90
+    concurrency:
+      group: devos-npm-release
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write
-      actions: write
-      pull-requests: read
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_SHA: ${{ inputs.sha }}
+      VER: ${{ needs.ci.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
-      - name: Check if release branch merge
-        id: check
-        run: |
-          V=$(node -p "require('./package.json').version")
-          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" > "$RUNNER_TEMP/merged.json"
-          jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --arg ver "$V" '
-            any(.[]; .merged_at != null and .merge_commit_sha == $sha and .base.ref == "master" and
-              .head.repo.full_name == $repo and (.head.ref | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}_release-v")) and
-              (.head.ref | endswith("_release-v" + $ver))) | "is_release=\(.)"' "$RUNNER_TEMP/merged.json" >> "$GITHUB_OUTPUT"
-        env:
-          GH_TOKEN: ${{ github.token }}
-
-      - name: Check plugin manifest versions (#4449)
-        # Codex/Claude plugin marketplaces detect updates by the declared
-        # manifest version vs the installed cache version, so the four
-        # manifests (.agents/plugins, .claude-plugin x2, plugins/codex) must
-        # match package.json. The release branch carries the synced manifests
-        # as their own commit (reference/release.md step 3.5); drift here
-        # means the branch was prepared without that step — fail fast, before
-        # any CI dispatch, tag, or publish.
-        if: steps.check.outputs.is_release == 'true'
-        run: node scripts/sync-codex-plugin-version.mjs --check
-
-      - name: Full CI dispatch (missing lanes, publish sha)
-        # Policy (2026-10-10, after the v0.1.192 carve-out): every release
-        # channel must run the COMPLETE CI set at the exact publish sha before
-        # npm publish. This merge already ran all lanes as a PR — dispatch only
-        # whatever has no run here (idempotent); the Full CI gate step before
-        # Create tag blocks publish until all lanes are green. EXTRA_MATCH_SHAS
-        # reuses the PR-head green runs (HEAD^2), so a normal PR release pays
-        # zero extra CI — same semantics as branch-protection required checks.
-        if: steps.check.outputs.is_release == 'true'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          GITHUB_SHA="$(git rev-parse HEAD)"
-          EXTRA_MATCH_SHAS="$(git rev-parse HEAD^2 2>/dev/null || true)"
-          export GITHUB_SHA EXTRA_MATCH_SHAS
-          CI_FULL_DISPATCH=1 node scripts/release-ci-gate.mjs --dispatch
-
-      - name: Probe full-suite reuse (#3539)
-        # One-shot, non-blocking: is the full suite ALREADY proven green at
-        # the PR head (every required lane has a green run there)? Together
-        # with "master did not move since", that lets Build-and-test skip its
-        # local full pass — the one-click fallback chain then pays for the
-        # full suite exactly once. Any doubt falls back to running it.
-        if: steps.check.outputs.is_release == 'true'
-        id: reuse
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          GITHUB_SHA="$(git rev-parse HEAD)"
-          EXTRA_MATCH_SHAS="$(git rev-parse HEAD^2 2>/dev/null || true)"
-          export GITHUB_SHA EXTRA_MATCH_SHAS
-          node scripts/release-ci-gate.mjs --probe-reuse
-
-      - name: Setup
-        if: steps.check.outputs.is_release == 'true'
-        run: npm ci
-
-      - name: Build and test
-        if: steps.check.outputs.is_release == 'true'
-        # keep the claude-native live e2e subtests in this pre-publish gate (#1248)
+      - name: Проверить изменения после CI
+        run: node scripts/check-devos-release.mjs
+      - run: npm ci
+      - name: Проверить типы, выполнить тесты и собрать пакет
         env:
           ACP_TEST_CLAUDE_NATIVE: "1"
         run: |
           npm run typecheck
-          # #3539: skip the local full pass only when it is provably redundant —
-          # every required lane already green at the PR head (reuse probe above)
-          # AND master did not move since (HEAD^2..HEAD empty), i.e. the PR-head
-          # tree IS this tree. Human-cut release PRs (core lanes only) never
-          # skip: their e2e lanes are absent at the PR head, so this runs
-          # exactly as before. The Full CI gate below still blocks publish.
-          MASTER_ONLY="$(git rev-list --count HEAD^2..HEAD 2>/dev/null || echo 1)"
-          if [ "${{ steps.reuse.outputs.allLanesReused }}" = "yes" ] && [ "$MASTER_ONLY" -eq 0 ]; then
-            echo "full suite already green at the PR head and master did not move since — skipping the local full pass (#3539)"
-          else
-            npm test
-          fi
-          # Published build: main data channel, so the stamp keeps the production data root (#8167).
+          npm test
           BILI_DATA_CHANNEL=main npm run build
 
-      - name: Read version
-        if: steps.check.outputs.is_release == 'true'
-        id: version
+      - name: Проверить запись о выпуске, если она есть
         run: |
-          V="$(node -p "require('./package.json').version")"
-          case "$V" in
-            0.0.*)
-              echo "::error::package.json version $V is below 0.1.0 — official releases must always sort above the 0.0.x PR-build line (#1385)"
-              exit 1
-              ;;
-          esac
-          echo "version=$V" >> $GITHUB_OUTPUT
-
-      - name: Check if prerelease
-        if: steps.check.outputs.is_release == 'true'
-        id: pre
-        run: |
-          if echo "${{ steps.version.outputs.version }}" | grep -q '-'; then
-            echo "tag=dev" >> $GITHUB_OUTPUT
-            echo "prerelease=true" >> $GITHUB_OUTPUT
-          else
-            echo "tag=latest" >> $GITHUB_OUTPUT
-            echo "prerelease=false" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Verify release-notes entry (#1870)
-        # Policy (2026-10-04 revision of #1870): entries are OPT-IN severity
-        # declarations — only severe releases need one; ordinary releases ship
-        # silently with NO entry. Missing entry => notice + pass; present
-        # entry => validated and logged.
-        if: steps.check.outputs.is_release == 'true' && steps.pre.outputs.prerelease == 'false'
-        run: |
-          VER="${{ steps.version.outputs.version }}"
           node -e "
             const notes = require('./release-notes/package.json').billionContextReleaseNotes;
             const entry = notes && notes.releases && notes.releases.find((e) => e.version === process.argv[1]);
@@ -163,26 +114,11 @@ jobs:
             console.log('release-notes entry ok:', entry.version, '[' + entry.tier + ']', entry.summary.slice(0, 80));
           " "$VER"
 
-      - name: Full CI gate (all lanes green at this sha)
-        # Hard precondition for publish: every required lane green at the
-        # publish sha (or reused green PR-head run). Any red lane or timeout
-        # ⇒ release fails, nothing is published.
-        if: steps.check.outputs.is_release == 'true'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CI_GATE_TIMEOUT_MIN: "60"
-        run: |
-          GITHUB_SHA="$(git rev-parse HEAD)"
-          EXTRA_MATCH_SHAS="$(git rev-parse HEAD^2 2>/dev/null || true)"
-          export GITHUB_SHA EXTRA_MATCH_SHAS
-          node scripts/release-ci-gate.mjs --wait
-
-      - name: Verify DevOS package
-        if: steps.check.outputs.is_release == 'true'
+      - name: Проверить состав и ограничения пакета DevOS
         run: |
           node scripts/stage-devos.mjs
           cd tmp/devos-package
-          node -e "const p=require('./package.json'); if(p.name!=='@devos-dsh/billion-context'||p.version!==require('../../package.json').version||p.scripts||p.engines?.dsh!=='>=0.2.2-rc.5') process.exit(1)"
+          node -e "const p=require('./package.json'); if(p.name!=='@devos-dsh/billion-context'||p.version!==process.env.VER||p.scripts||p.engines?.dsh!=='>=0.2.2-rc.5') process.exit(1)"
           mkdir -p "$RUNNER_TEMP/dsh-verify"
           DSH_HOME="$RUNNER_TEMP/dsh-verify" node dist/index.js --version
           if DSH_HOME="$RUNNER_TEMP/dsh-verify" node dist/index.js update --help 2> "$RUNNER_TEMP/managed.log"; then exit 1; fi
@@ -190,43 +126,27 @@ jobs:
           npm pack --dry-run --ignore-scripts --json > "$RUNNER_TEMP/package-files.json"
           node -e "const files=require(process.argv[1])[0].files.map(f=>f.path); for(const item of ['dist/index.js','dist/agent/dsh-native.js','dist/agent/dsh-compaction-gate.js','dist/agent/dsh-native-client.js','dsh.bundle.patch.yml','locale/ru.json','gate/ru.json','icon.svg','LICENSE','README.md']) if(!files.includes(item)) throw Error(item)" "$RUNNER_TEMP/package-files.json"
 
-      - name: Publish DevOS package
-        if: steps.check.outputs.is_release == 'true'
+      - name: Повторно сверить удалённые ссылки перед публикацией
+        run: node scripts/check-devos-release.mjs
+      - name: Опубликовать пакет DevOS
         working-directory: tmp/devos-package
         run: npm publish --tag latest --access public --provenance --ignore-scripts
         env:
           NODE_AUTH_TOKEN: ${{ secrets.DEVOS_NPM_TOKEN }}
 
-      - name: Notify DevOS plugin catalog
-        if: steps.check.outputs.is_release == 'true'
+      - name: Уведомить каталог плагинов DevOS
         env:
-          DISPATCH_TOKEN: ${{ secrets.CATALOG_DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ secrets.CATALOG_DISPATCH_TOKEN }}
         run: |
-          if [ -z "${DISPATCH_TOKEN:-}" ]; then
-            echo "CATALOG_DISPATCH_TOKEN не задан — пропуск repository_dispatch."
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo '::notice::CATALOG_DISPATCH_TOKEN не задан. Каталог обновится при следующей плановой синхронизации.'
             exit 0
           fi
-          VER="${{ steps.version.outputs.version }}"
-          curl -fsS -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer $DISPATCH_TOKEN" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/alexey-marochkin/devos-dsh-catalog/dispatches" \
-            -d "$(jq -nc --arg pkg "@devos-dsh/billion-context" --arg ver "$VER" --arg repo "${{ github.repository }}" --arg sha "${{ github.sha }}" '{event_type: "plugin-published", client_payload: {package: $pkg, version: $ver, repo: $repo, sha: $sha}}')"
+          jq -nc --arg pkg '@devos-dsh/billion-context' --arg ver "$VER" --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
+            '{event_type: "plugin-published", client_payload: {package: $pkg, version: $ver, repo: $repo, sha: $sha}}' | \
+            gh api repos/alexey-marochkin/devos-dsh-catalog/dispatches --input -
 
-      - name: Create tag
-        if: steps.check.outputs.is_release == 'true'
-        run: |
-          git tag "devos-v${{ steps.version.outputs.version }}"
-          git push origin "devos-v${{ steps.version.outputs.version }}"
-
-      - name: Create GitHub Release
-        if: steps.check.outputs.is_release == 'true'
-        run: |
-          VER="${{ steps.version.outputs.version }}"
-          curl -sS -f -X POST \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${{ github.repository }}/releases" \
-            -d "{\"tag_name\":\"devos-v${VER}\",\"name\":\"DevOS v${VER}\",\"prerelease\":false,\"generate_release_notes\":true}"
+      - name: Создать GitHub Release по существующему тегу
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "DevOS v$VER" --generate-notes

@@ -1,5 +1,18 @@
 # Release Workflow Reference
 
+## DevOS
+
+Для `alexey-marochkin/billion-context` выпуск `@devos-dsh/billion-context` идёт **без внутреннего PR**. Правила ниже про слияние PR, одно нажатие и отдельную публикацию ядра относятся к upstream.
+
+1. Только по команде владельца на конкретную версию подготовить от актуального `develop` ветку `YYYY-MM-DD_release-vX.Y.Z`. Отдельно зафиксировать версию и lock-файл, затем синхронизировать манифесты (`node scripts/sync-codex-plugin-version.mjs`). Проверить типы, целевые тесты, сборку и чистоту дерева. Включить проверенные коммиты в `develop`.
+2. Сверить через `gh` аккаунт `alexey-marochkin`, адрес `origin` и удалённый `master`. Обновить `master` до проверенного `develop` только fast-forward, отправить `master` и убедиться, что SHA совпадает. Обычный push в `master` пакет не публикует. Затем создать **новый** тег `devos-vX.Y.Z` на этом SHA и отправить только его в `origin`. Не перемещать существующие теги.
+3. В Actions проверить **два** запуска `Release`: первый на создании тега передаёт тег и SHA второму на `master`. Первый успешный запуск ещё не означает публикацию. Окружение `devos-npm` разрешает только `master`. Второй запуск проверяет удалённые ссылки, версию и манифесты, запускает полную матрицу и восемь E2E и проверяет их собственные ID и SHA. Для реального Codex обязательны секреты репозитория `E2E_UPSTREAM_URL` и `E2E_UPSTREAM_KEY`. Отмена, пропуск внешнего теста из-за отсутствия настроек, ошибка или тайм-аут блокируют публикацию.
+4. После CI выполняются типизация, тесты, сборка `main`, проверка пакета и повторная сверка ссылок. Только CI публикует пакет с provenance из `tmp/devos-package` с `DEVOS_NPM_TOKEN` из окружения. Проверить npm `latest`, GitHub Release и каталог. Без `CATALOG_DISPATCH_TOKEN` каталог подхватит пакет при плановой синхронизации, а не сразу.
+
+При временном сбое до публикации и неизменном SHA можно повторить запуск на `master`. Если изменился код — нужен новый согласованный тег. При сбое после публикации сначала проверить наличие версии в npm и завершить только пропущенный этап, не публиковать повторно.
+
+## Upstream
+
 > **Not auto-loaded.** On-demand mechanics pulled out of `AGENTS.md` §5 to keep the
 > auto-loaded spec lean. The hard rules (never manual publish, version-only-on-release-branch,
 > kernel changes are human-gated, updater changes need a no-op release first) stay in

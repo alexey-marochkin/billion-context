@@ -9,6 +9,8 @@
 // must run before publish.
 //
 // Modes:
+//   --run-full   DevOS: запустить все девять проверок master заново и дождаться
+//                именно их ID. Старые, сокращённые и соседние прогоны не подходят.
 //   --dispatch   Fire (workflow_dispatch) every required lane that has no run
 //                at any target sha. Idempotent: lanes with an existing run
 //                (any status) are left alone. Exception: approval-gated
@@ -35,8 +37,7 @@
 //                exits non-zero, which the calling step absorbs via
 //                continue-on-error:true — so the output stays absent or "no"
 //                and callers treat that as "run the local suite anyway"
-//                (#3539: release.yml skips its local full pass only when the
-//                full suite is provably green at the PR head).
+//                (#3539, upstream release workflows).
 //
 // Env:
 //   GITHUB_TOKEN         token with actions:read (+ actions:write for --dispatch)
@@ -106,8 +107,9 @@ const RED_CONCLUSIONS = new Set([
 ]);
 
 const mode = process.argv[2];
-if (mode !== "--dispatch" && mode !== "--wait" && mode !== "--probe-reuse") {
-  console.error("usage: release-ci-gate.mjs --dispatch | --wait | --probe-reuse");
+const runFull = mode === "--run-full";
+if (!runFull && mode !== "--dispatch" && mode !== "--wait" && mode !== "--probe-reuse") {
+  console.error("usage: release-ci-gate.mjs --run-full | --dispatch | --wait | --probe-reuse");
   process.exit(2);
 }
 
@@ -121,7 +123,7 @@ if (!token || !repo || !publishSha || !refName) {
   process.exit(2);
 }
 
-const required = (process.env.REQUIRED_CI_WORKFLOWS || DEFAULT_REQUIRED.join(","))
+const required = runFull ? DEFAULT_REQUIRED : (process.env.REQUIRED_CI_WORKFLOWS || DEFAULT_REQUIRED.join(","))
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
@@ -130,7 +132,7 @@ if (!required.length) {
   process.exit(2);
 }
 
-const extraShas = (process.env.EXTRA_MATCH_SHAS || "")
+const extraShas = runFull ? [] : (process.env.EXTRA_MATCH_SHAS || "")
   .split(",")
   .map((s) => s.trim().replace(/^refs\/heads\//, ""))
   .filter((s) => s && s !== publishSha);
@@ -266,10 +268,25 @@ async function cancelStaleRuns(targetSha) {
   }
 }
 
+const runIds = new Map();
+
+// Проверяем ответ по ID из dispatch, в том числе гонку перемещения master между запросами.
+async function dispatchedRun(workflow) {
+  const id = runIds.get(workflow);
+  const res = await api(`/repos/${repo}/actions/runs/${id}`);
+  if (!res.ok) throw new Error(`${workflow} #${id}: HTTP ${res.status}`);
+  const run = await res.json();
+  if (run.id !== id || run.path !== `.github/workflows/${workflow}` || run.event !== "workflow_dispatch" ||
+      run.head_branch !== refName || run.head_sha !== publishSha) {
+    throw new Error(`${workflow} #${id}: запуск не соответствует ${refName}@${publishSha}`);
+  }
+  return run;
+}
+
 async function laneStates(targetSha) {
   const states = {};
   for (const wf of required) {
-    const atTarget = await latestRunAt(wf, targetSha);
+    const atTarget = runFull ? await dispatchedRun(wf) : await latestRunAt(wf, targetSha);
     if (atTarget) {
       const label = targetSha === publishSha ? "publish sha" : "tracked head";
       states[wf] = { run: atTarget, via: `${label} ${targetSha.slice(0, 8)}` };
@@ -319,21 +336,27 @@ async function dispatchMissing(states, targetSha) {
     // CI_FULL_DISPATCH: ci.yml's plan job defaults to CORE scope for bare
     // workflow_dispatch; release branches need the FULL matrix so the whole
     // chain pays for the full suite exactly once (#3539).
-    const payload = wf === "ci.yml" && process.env.CI_FULL_DISPATCH === "1"
-      ? { ref: refName, inputs: { full: true } }
-      : { ref: refName };
+    const payload = { ref: refName };
+    if (wf === "ci.yml" && (runFull || process.env.CI_FULL_DISPATCH === "1")) payload.inputs = { full: true };
+    if (runFull && wf === "ci-e2e.yml") payload.inputs = { require_upstream: true };
+    if (runFull) payload.return_run_details = true;
     const res = await api(`/repos/${repo}/actions/workflows/${encodeURIComponent(wf)}/dispatches`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (res.status !== 204) {
+    if (runFull && res.ok) {
+      const id = res.status === 200 && (await res.json()).workflow_run_id;
+      if (!Number.isSafeInteger(id) || id <= 0) throw new Error(`${wf}: GitHub не вернул workflow_run_id`);
+      runIds.set(wf, id);
+      console.log(`https://github.com/${repo}/actions/runs/${id}`);
+    } else if (res.status !== 204) {
       const body = await res.text().catch(() => "");
       console.error(`::error::dispatch ${wf} at ref ${refName} → HTTP ${res.status}: ${body.slice(0, 300)}`);
       console.error(`::error::${wf} has no run at ${targetSha.slice(0, 8)} and cannot be dispatched (missing workflow_dispatch trigger, or file absent from the default branch). Refusing to publish without it.`);
       process.exit(1);
     }
-    console.log(`dispatched ${wf} at ref ${refName}${payload.inputs ? " (full scope)" : ""}`);
+    console.log(`dispatched ${wf} at ref ${refName}${payload.inputs?.full ? " (full scope)" : ""}`);
     fired += 1;
   }
   if (!fired) console.log("no missing lanes — nothing dispatched");
@@ -376,7 +399,8 @@ async function main() {
     return;
   }
 
-  if (mode === "--dispatch") {
+  if (runFull && (refName !== "master" || dryRun)) throw new Error("--run-full требует master без DRY_RUN");
+  if (mode === "--dispatch" || runFull) {
     const head = await branchHead(refName);
     if (head !== publishSha) {
       console.error(
@@ -385,20 +409,24 @@ async function main() {
       );
       process.exit(1);
     }
-    await cancelStaleRuns(publishSha);
-    const states = await laneStates(publishSha);
-    printStates(states);
-    await dispatchMissing(states, publishSha);
-    return;
+    if (!runFull) {
+      await cancelStaleRuns(publishSha);
+      const states = await laneStates(publishSha);
+      printStates(states);
+      await dispatchMissing(states, publishSha);
+      return;
+    }
+    await dispatchMissing({}, publishSha);
   }
 
-  // --wait
+  // --wait / --run-full
   const timeoutMin = Number(process.env.CI_GATE_TIMEOUT_MIN || 60);
-  const pollSec = Number(process.env.CI_GATE_POLL_SEC || 20);
+  // Девять запросов за цикл: за час не исчерпываем лимит 1000 запросов GITHUB_TOKEN.
+  const pollSec = Number(process.env.CI_GATE_POLL_SEC || (runFull ? 45 : 20));
   const deadline = Date.now() + timeoutMin * 60_000;
-  const trackHead = process.env.WAIT_TRACK_HEAD === "1";
+  const trackHead = !runFull && process.env.WAIT_TRACK_HEAD === "1";
   let targetSha = publishSha;
-  await cancelStaleRuns(targetSha);
+  if (!runFull) await cancelStaleRuns(targetSha);
   let attempt = 0;
   for (;;) {
     attempt += 1;

@@ -1,5 +1,7 @@
 # Git / PR Reference
 
+> **Форк DevOS (`alexey-marochkin/billion-context`).** Локальные задачи начинаем от `develop` и после проверки включаем в `develop` без внутреннего PR. PR нужен только при передаче изменений в `ranxianglei/billion-context` по отдельному поручению. Используем `gh` с явным `--repo`, не извлекаем токены из Git. [Выпуск форка](release.md#devos) не зависит от PR. Дальше описаны процедуры upstream.
+
 > **Not auto-loaded.** On-demand mechanics pulled out of `AGENTS.md` §4 to keep the
 > auto-loaded spec lean. The prohibitions (never force-push/merge/publish/print-PAT,
 > branch naming, version discipline) stay in [`AGENTS.md` §4](../AGENTS.md#4-git-safety-rules-mandatory);

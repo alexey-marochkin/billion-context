@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   sync-discussions:
+    if: github.repository == 'ranxianglei/billion-context'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

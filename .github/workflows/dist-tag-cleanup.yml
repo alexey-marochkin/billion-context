@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   cleanup:
+    if: github.repository == 'ranxianglei/billion-context'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     # Transient runner↔registry blips (ECONNRESET) must not red a PR (#2611):
