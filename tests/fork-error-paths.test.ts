@@ -22,7 +22,7 @@ import { setLogCapture } from "../src/logger.ts";
 
 const MODEL = "claude-test";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-fork-errors-"));
-test.after(() => rmSync(testRoot, { recursive: true, force: true }));
+test.after(() => rmSync(testRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 process.env.NODE_ENV = "test";
 process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_TEST_FORCE_FULL_DDL = "1";
@@ -66,12 +66,12 @@ async function harness(logs: string[], egressPlane: "0" | "1" = "1") {
         origin: `http://127.0.0.1:${paddr.port}`,
         base: `http://127.0.0.1:${paddr.port}/bili/${upstreamUrl}/v1/chat/completions`,
         close: async (storeToClose: SessionStore) => {
-            storeToClose.cancelAll();
             proxy.close();
-            proxy.closeIdleConnections?.();
+            proxy.closeAllConnections();
             upstream.close();
             upstream.closeIdleConnections?.();
             await Promise.all([once(proxy, "close"), once(upstream, "close")]);
+            storeToClose.closeQuietly();
         },
     };
 }

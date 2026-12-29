@@ -18,6 +18,8 @@ import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
+import { scanAnchorTags } from "../src/server/egress-anchor.ts";
+import { stripAcpTags } from "../src/loop/tag-echo-filter.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { dshPersonaFingerprintApplies, openaiSystemTextForPersona } from "../src/session-id.ts";
 // #2989: rig hygiene resets the LIVE session-order registry (the persona-
@@ -31,6 +33,7 @@ import { getSession, peekSession, _resetSessionsForTest } from "../src/session.t
 
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 
 const MODEL = "claude-sonnet-4-5";
 const MAIN_SYSTEM = "You are DeepSeek Harness, the main coding agent.\nWorkspace: /tmp.";
@@ -140,6 +143,53 @@ const mainMsgs = (n: number): { role: string; content: string }[] =>
         content: `main-${i + 1}-` + "z".repeat(6000),
     }));
 
+type Turn = "main" | "review";
+
+// #9633: продолжаем диалог ответом прокси вместе с его якорем; у stateless review якоря нет.
+async function readReply<T>(response: Response, turn: Turn): Promise<T> {
+    const body = await response.text();
+    assert.equal(response.status, 200, body);
+    assert.equal(scanAnchorTags(body).length, turn === "main" ? 1 : 0, body);
+    return JSON.parse(body) as T;
+}
+
+function assertReplyParts(turn: Turn, text: string | undefined, reasoning: string | undefined) {
+    assert.ok(text);
+    assert.equal(turn === "main" ? stripAcpTags(text) : text, "ok");
+    if (turn === "main") assert.equal(scanAnchorTags(reasoning ?? "").length, 1);
+}
+
+async function chatReply(response: Response, turn: Turn) {
+    type Message = { role: string; content: string; reasoning_content?: string };
+    const { choices } = await readReply<{ choices: { message: Message }[] }>(response, turn);
+    const reply = choices[0].message;
+    assert.equal(reply.role, "assistant");
+    assertReplyParts(turn, reply.content, reply.reasoning_content);
+    return reply;
+}
+
+async function responsesOutput(response: Response, turn: Turn) {
+    type Item = { type: "message"; role: string; content: { type: string; text: string }[] }
+        | { type: "reasoning"; summary: { type: string; text: string }[] };
+    const { output } = await readReply<{ output: Item[] }>(response, turn);
+    const reply = output.find(item => item.type === "message");
+    assert.ok(reply);
+    assert.equal(reply.role, "assistant");
+    const text = reply.content.find(part => part.type === "output_text")?.text;
+    const reasoning = output.find(item => item.type === "reasoning")?.summary.find(part => part.type === "summary_text")?.text;
+    assertReplyParts(turn, text, reasoning);
+    return output;
+}
+
+async function googleReply(response: Response, turn: Turn) {
+    type Content = { role: string; parts: { text: string; thought?: boolean }[] };
+    const { candidates } = await readReply<{ candidates: { content: Content }[] }>(response, turn);
+    const reply = candidates[0].content;
+    assert.equal(reply.role, "model");
+    assertReplyParts(turn, reply.parts.find(part => !part.thought)?.text, reply.parts.find(part => part.thought === true)?.text);
+    return reply;
+}
+
 // #4438 supersedes the #1916/#2203 fork design for the auto-review shape:
 // successive review blobs are freshly re-serialized each call (ids churn, no
 // compression benefit in a persisted lane) and the forked lane is exactly the
@@ -155,17 +205,18 @@ test("e2e openai lane #4438: review persona rides the stateless side passthrough
         const tools = [{ type: "function", function: { name: "bash", description: "run", parameters: { type: "object", properties: {} } } }];
 
         // Phase 1 — main turn claims the raw key (anchor: MAIN_SYSTEM).
+        const history = mainMsgs(13);
+        const system = { role: "system", content: MAIN_SYSTEM };
         const r1 = await fetch(url, {
             method: "POST",
             headers,
-            body: JSON.stringify({ model: MODEL, max_tokens: 64_000, tools, messages: [{ role: "system", content: MAIN_SYSTEM }, ...mainMsgs(12)] }),
+            body: JSON.stringify({ model: MODEL, max_tokens: 64_000, tools, messages: [system, ...history] }),
         });
-        assert.equal(r1.status, 200);
-        await r1.text();
+        const firstReply = await chatReply(r1, "main");
         const main = getSession(CONV);
         assert.ok(main, "main session exists under the raw conversation key");
-        assert.ok(Object.keys(main.state.messageRefs.byRaw).length >= 12, "refs assigned to the main history");
-        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= 12, "remembered snapshot holds the main view");
+        assert.ok(Object.keys(main.state.messageRefs.byRaw).length >= history.length, "refs assigned to the main history");
+        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= history.length, "remembered snapshot holds the main view");
 
         // Phase 2 — auto-review shape (fixed REVIEW_POLICY system + flattened
         // blob) under the SAME conversation id: stateless passthrough, no fork.
@@ -178,30 +229,28 @@ test("e2e openai lane #4438: review persona rides the stateless side passthrough
             ],
         });
         const r2 = await fetch(url, { method: "POST", headers, body: JSON.stringify(review("user: build it\nassistant: ok")) });
-        assert.equal(r2.status, 200);
-        await r2.text();
+        await chatReply(r2, "review");
         const fork = forkKey(CONV, REVIEW_SYSTEM);
         assert.ok(!peekSession(fork), "review request minted NO forked session (#4438 stateless passthrough)");
-        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= 12, "remembered snapshot still holds the main view");
+        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= history.length, "remembered snapshot still holds the main view");
         assert.equal(getSession(CONV)?.stats.requests, 1, "main session request count unchanged by the review");
-        assert.ok(Object.keys(getSession(CONV).state.messageRefs.byRaw).length >= 12, "main refs intact after the review");
+        assert.ok(Object.keys(getSession(CONV).state.messageRefs.byRaw).length >= history.length, "main refs intact after the review");
 
         // Phase 3 — a second review (same policy system, fresh blob) is just
         // another stateless passthrough: still no fork, still no drift.
         const r3 = await fetch(url, { method: "POST", headers, body: JSON.stringify(review("user: build it again\nassistant: done")) });
-        assert.equal(r3.status, 200);
-        await r3.text();
+        await chatReply(r3, "review");
         assert.ok(!peekSession(fork), "successive reviews stay stateless — no fork accumulates");
         assert.equal(getSession(CONV)?.stats.requests, 1, "main session still at one request");
 
         // Phase 4 — a main turn (MAIN_SYSTEM) keeps the raw key (anchor).
+        history.push(firstReply, { role: "user", content: "continue" });
         const r4 = await fetch(url, {
             method: "POST",
             headers,
-            body: JSON.stringify({ model: MODEL, max_tokens: 64_000, tools, messages: [{ role: "system", content: MAIN_SYSTEM }, ...mainMsgs(4)] }),
+            body: JSON.stringify({ model: MODEL, max_tokens: 64_000, tools, messages: [system, ...history] }),
         });
-        assert.equal(r4.status, 200);
-        await r4.text();
+        const nextReply = await chatReply(r4, "main");
         assert.equal(getSession(CONV)?.stats.requests, 2, "main turn still rides the raw key");
 
         // Phase 5 — conversations map discipline (#970): the raw key points at
@@ -214,9 +263,9 @@ test("e2e openai lane #4438: review persona rides the stateless side passthrough
 
         // Phase 6 — a system-less auxiliary call is non-anchoring: verbatim
         // key, rides the main session (kernel empty-instructions path).
-        const r5 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: mainMsgs(1) }) });
-        assert.equal(r5.status, 200);
-        await r5.text();
+        history.push(nextReply, { role: "user", content: "hi" });
+        const r5 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: history }) });
+        await chatReply(r5, "main");
         assert.equal(getSession(CONV)?.stats.requests, 3, "system-less request keeps the raw key");
     } finally {
         await closeRig(rig);
@@ -285,17 +334,17 @@ test("e2e responses lane #2203/#4438: review persona rides the stateless side pa
         const tools = [{ type: "function", name: "bash", description: "run", parameters: { type: "object", properties: {} } }];
 
         // Phase 1 — main turn claims the raw key (anchor: MAIN_SYSTEM as `instructions`).
+        const input: unknown[] = mainMsgs(13);
         const r1 = await fetch(url, {
             method: "POST",
             headers,
-            body: JSON.stringify({ model: MODEL, max_output_tokens: 64_000, instructions: MAIN_SYSTEM, input: mainMsgs(12), tools }),
+            body: JSON.stringify({ model: MODEL, max_output_tokens: 64_000, instructions: MAIN_SYSTEM, input, tools }),
         });
-        assert.equal(r1.status, 200);
-        await r1.text();
+        const firstReply = await responsesOutput(r1, "main");
         const main = getSession(CONV);
         assert.ok(main, "main session exists under the raw conversation key");
-        assert.ok(Object.keys(main.state.messageRefs.byRaw).length >= 12, "refs assigned to the main history");
-        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= 12, "remembered snapshot holds the main view");
+        assert.ok(Object.keys(main.state.messageRefs.byRaw).length >= input.length, "refs assigned to the main history");
+        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= input.length, "remembered snapshot holds the main view");
 
         // Phase 2 — auto-review shape (fixed REVIEW_POLICY instructions +
         // flattened blob) under the SAME conversation id: stateless passthrough.
@@ -309,30 +358,28 @@ test("e2e responses lane #2203/#4438: review persona rides the stateless side pa
             input: [{ role: "user", content: `Conversation transcript (flattened):\n${blob}\nDecide: risky?` }],
         });
         const r2 = await fetch(url, { method: "POST", headers, body: JSON.stringify(review("user: build it\nassistant: ok")) });
-        assert.equal(r2.status, 200);
-        await r2.text();
+        await responsesOutput(r2, "review");
         const fork = forkKey(CONV, REVIEW_SYSTEM);
         assert.ok(!peekSession(fork), "review request minted NO forked session (#4438 stateless passthrough)");
-        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= 12, "remembered snapshot still holds the main view");
+        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= input.length, "remembered snapshot still holds the main view");
         assert.equal(getSession(CONV)?.stats.requests, 1, "main session request count unchanged by the review");
-        assert.ok(Object.keys(getSession(CONV).state.messageRefs.byRaw).length >= 12, "main refs intact after the review");
+        assert.ok(Object.keys(getSession(CONV).state.messageRefs.byRaw).length >= input.length, "main refs intact after the review");
 
         // Phase 3 — a second review (same policy instructions, fresh blob) is
         // just another stateless passthrough: still no fork, still no drift.
         const r3 = await fetch(url, { method: "POST", headers, body: JSON.stringify(review("user: build it again\nassistant: done")) });
-        assert.equal(r3.status, 200);
-        await r3.text();
+        await responsesOutput(r3, "review");
         assert.ok(!peekSession(fork), "successive reviews stay stateless — no fork accumulates");
         assert.equal(getSession(CONV)?.stats.requests, 1, "main session still at one request");
 
         // Phase 4 — a main turn (MAIN_SYSTEM) keeps the raw key (anchor).
+        input.push(...firstReply, { role: "user", content: "continue" });
         const r4 = await fetch(url, {
             method: "POST",
             headers,
-            body: JSON.stringify({ model: MODEL, max_output_tokens: 64_000, instructions: MAIN_SYSTEM, input: mainMsgs(4), tools }),
+            body: JSON.stringify({ model: MODEL, max_output_tokens: 64_000, instructions: MAIN_SYSTEM, input, tools }),
         });
-        assert.equal(r4.status, 200);
-        await r4.text();
+        const nextReply = await responsesOutput(r4, "main");
         assert.equal(getSession(CONV)?.stats.requests, 2, "main turn still rides the raw key");
 
         // Phase 5 — conversations map discipline (#970/#2156): the raw key
@@ -344,9 +391,9 @@ test("e2e responses lane #2203/#4438: review persona rides the stateless side pa
 
         // Phase 6 — an instructions-less auxiliary call is non-anchoring:
         // verbatim key, rides the main session (kernel empty-instructions path).
-        const r5 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_output_tokens: 64_000, input: mainMsgs(1) }) });
-        assert.equal(r5.status, 200);
-        await r5.text();
+        input.push(...nextReply, { role: "user", content: "hi" });
+        const r5 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_output_tokens: 64_000, input }) });
+        await responsesOutput(r5, "main");
         assert.equal(getSession(CONV)?.stats.requests, 3, "instructions-less request keeps the raw key");
     } finally {
         await closeRig(rig);
@@ -478,21 +525,24 @@ test("e2e allowlist pin: a non-dsh plugin agent with two different systems stays
     try {
         const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/chat/completions`;
         const headers: Record<string, string> = { "content-type": "application/json", "x-bili-plugin": "test-agent", "x-bili-plugin-conversation": CONV };
+        // Без истории review сохраняет форму sidecar: проверяется именно allowlist, а не запрет replay.
+        const question = { role: "user", content: "risky?" };
         const r1 = await fetch(url, {
             method: "POST",
             headers,
-            body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: MAIN_SYSTEM }, ...mainMsgs(2)] }),
+            body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: REVIEW_SYSTEM }, question] }),
         });
-        await r1.text();
+        const firstReply = await chatReply(r1, "main");
         const r2 = await fetch(url, {
             method: "POST",
             headers,
-            body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: REVIEW_SYSTEM }, { role: "user", content: "risky?" }] }),
+            body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: MAIN_SYSTEM }, question, firstReply, { role: "user", content: "continue" }] }),
         });
-        await r2.text();
+        await chatReply(r2, "main");
         assert.ok(peekSession(CONV), "session exists under the raw key");
         assert.equal(peekSession(CONV)?.stats.requests, 2, "both requests rode the same session — no persona fork for non-dsh agents (#1106 verbatim keying)");
         assert.ok(!peekSession(forkKey(CONV, REVIEW_SYSTEM)), "no forked session was created");
+        assert.ok(!peekSession(forkKey(CONV, MAIN_SYSTEM)), "the new system did not fork the session");
     } finally {
         await closeRig(rig);
     }
@@ -527,13 +577,13 @@ test("e2e google lane #2730/#4438: review persona rides the stateless side passt
             }));
 
         // Phase 1 — main turn claims the raw key (anchor: MAIN_SYSTEM as systemInstruction).
-        const r1 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ contents: gContents(12), systemInstruction: { parts: [{ text: MAIN_SYSTEM }] }, generationConfig: { maxOutputTokens: 64_000 } }) });
-        assert.equal(r1.status, 200);
-        await r1.text();
+        const contents = gContents(13);
+        const r1 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ contents, systemInstruction: { parts: [{ text: MAIN_SYSTEM }] }, generationConfig: { maxOutputTokens: 64_000 } }) });
+        const firstReply = await googleReply(r1, "main");
         const main = getSession(CONV);
         assert.ok(main, "main session exists under the raw conversation key");
-        assert.ok(Object.keys(main.state.messageRefs.byRaw).length >= 12, "refs assigned to the main history");
-        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= 12, "remembered snapshot holds the main view");
+        assert.ok(Object.keys(main.state.messageRefs.byRaw).length >= contents.length, "refs assigned to the main history");
+        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= contents.length, "remembered snapshot holds the main view");
 
         // Phase 2 — auto-review shape (fixed REVIEW_POLICY systemInstruction +
         // flattened blob) under the SAME conversation id: stateless passthrough
@@ -544,26 +594,24 @@ test("e2e google lane #2730/#4438: review persona rides the stateless side passt
             generationConfig: { maxOutputTokens: 384_000 },
         });
         const r2 = await fetch(url, { method: "POST", headers, body: JSON.stringify(review("user: build it\nassistant: ok")) });
-        assert.equal(r2.status, 200);
-        await r2.text();
+        await googleReply(r2, "review");
         const fork = forkKey(CONV, REVIEW_SYSTEM);
         assert.ok(!peekSession(fork), "review request minted NO forked session on the google lane either (#4438)");
-        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= 12, "remembered snapshot still holds the main view");
+        assert.ok((_rememberedForTest().get(CONV)?.processed.length ?? 0) >= contents.length, "remembered snapshot still holds the main view");
         assert.equal(getSession(CONV)?.stats.requests, 1, "main session request count unchanged by the review");
-        assert.ok(Object.keys(getSession(CONV).state.messageRefs.byRaw).length >= 12, "main refs intact after the review");
+        assert.ok(Object.keys(getSession(CONV).state.messageRefs.byRaw).length >= contents.length, "main refs intact after the review");
 
         // Phase 3 — a second google-lane review is just another stateless
         // passthrough: still no fork, still no drift.
         const r3 = await fetch(url, { method: "POST", headers, body: JSON.stringify(review("user: build it again\nassistant: done")) });
-        assert.equal(r3.status, 200);
-        await r3.text();
+        await googleReply(r3, "review");
         assert.ok(!peekSession(fork), "successive reviews stay stateless on the google lane");
         assert.equal(getSession(CONV)?.stats.requests, 1, "main session still at one request");
 
         // Phase 4 — a main turn (MAIN_SYSTEM) keeps the raw key (anchor).
-        const r4 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ contents: gContents(4), systemInstruction: { parts: [{ text: MAIN_SYSTEM }] }, generationConfig: { maxOutputTokens: 64_000 } }) });
-        assert.equal(r4.status, 200);
-        await r4.text();
+        contents.push(firstReply, { role: "user", parts: [{ text: "continue" }] });
+        const r4 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ contents, systemInstruction: { parts: [{ text: MAIN_SYSTEM }] }, generationConfig: { maxOutputTokens: 64_000 } }) });
+        const nextReply = await googleReply(r4, "main");
         assert.equal(getSession(CONV)?.stats.requests, 2, "main turn still rides the raw key");
 
         // Phase 5 — conversations map discipline (#970/#2156): the raw key points
@@ -574,9 +622,9 @@ test("e2e google lane #2730/#4438: review persona rides the stateless side passt
 
         // Phase 6 — a systemInstruction-less auxiliary call is non-anchoring:
         // verbatim key, rides the main session (kernel empty-instructions path).
-        const r5 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }], generationConfig: { maxOutputTokens: 64_000 } }) });
-        assert.equal(r5.status, 200);
-        await r5.text();
+        contents.push(nextReply, { role: "user", parts: [{ text: "hi" }] });
+        const r5 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ contents, generationConfig: { maxOutputTokens: 64_000 } }) });
+        await googleReply(r5, "main");
         assert.equal(getSession(CONV)?.stats.requests, 3, "systemInstruction-less request keeps the raw key");
     } finally {
         await closeRig(rig);
@@ -595,13 +643,15 @@ test("e2e google lane allowlist pin: a non-dsh plugin agent with two different s
     try {
         const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1beta/models/gemini-test:generateContent`;
         const headers: Record<string, string> = { "content-type": "application/json", "x-bili-plugin": "test-agent", "x-bili-plugin-conversation": CONV };
-        const r1 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "u1" }] }], systemInstruction: { parts: [{ text: MAIN_SYSTEM }] }, generationConfig: { maxOutputTokens: 64_000 } }) });
-        await r1.text();
-        const r2 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "risky?" }] }], systemInstruction: { parts: [{ text: REVIEW_SYSTEM }] }, generationConfig: { maxOutputTokens: 64_000 } }) });
-        await r2.text();
+        const question = { role: "user", parts: [{ text: "risky?" }] };
+        const r1 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ contents: [question], systemInstruction: { parts: [{ text: REVIEW_SYSTEM }] }, generationConfig: { maxOutputTokens: 64_000 } }) });
+        const firstReply = await googleReply(r1, "main");
+        const r2 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ contents: [question, firstReply, { role: "user", parts: [{ text: "continue" }] }], systemInstruction: { parts: [{ text: MAIN_SYSTEM }] }, generationConfig: { maxOutputTokens: 64_000 } }) });
+        await googleReply(r2, "main");
         assert.ok(peekSession(CONV), "session exists under the raw key");
         assert.equal(peekSession(CONV)?.stats.requests, 2, "both requests rode the same session — no persona fork for non-dsh agents on the google lane (#1106 verbatim keying)");
         assert.ok(!peekSession(forkKey(CONV, REVIEW_SYSTEM)), "no forked session was created");
+        assert.ok(!peekSession(forkKey(CONV, MAIN_SYSTEM)), "the new system did not fork the session");
     } finally {
         await closeRig(rig);
     }
@@ -641,24 +691,17 @@ test("e2e cross-lane #3134/#4438: one dsh conversation id across google + openai
     const googleUrl = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1beta/models/gemini-test:generateContent`;
     const headers: Record<string, string> = { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": CONV };
     try {
-        const gContents = (n: number): { role: string; parts: { text: string }[] }[] =>
-            Array.from({ length: n }, (_, i): { role: string; parts: { text: string }[] } => ({
-                role: i % 2 === 0 ? "user" : "model",
-                parts: [{ text: `main-${i + 1}-` + "z".repeat(6000) }],
-            }));
-
         // Phase 1 — openai main turn (MAIN_SYSTEM) claims the raw key.
-        const r1 = await fetch(openaiUrl, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: MAIN_SYSTEM }, ...mainMsgs(12)] }) });
-        assert.equal(r1.status, 200);
-        await r1.text();
+        const history = mainMsgs(13);
+        const r1 = await fetch(openaiUrl, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: MAIN_SYSTEM }, ...history] }) });
+        const firstReply = await chatReply(r1, "main");
         assert.ok(getSession(CONV), "main session exists under the raw conversation key (openai main turn claimed it)");
         assert.equal(getSession(CONV)?.stats.requests, 1, "one main request on the raw key");
 
         // Phase 2 — the review persona rides the GOOGLE wire (same id, fixed
         // REVIEW_POLICY systemInstruction + flattened blob): stateless passthrough.
         const r2 = await fetch(googleUrl, { method: "POST", headers, body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Conversation transcript (flattened):\nuser: build it\nassistant: ok\nDecide: risky?" }] }], systemInstruction: { parts: [{ text: REVIEW_SYSTEM }] }, generationConfig: { maxOutputTokens: 384_000 } }) });
-        assert.equal(r2.status, 200);
-        await r2.text();
+        await googleReply(r2, "review");
         const fork = forkKey(CONV, REVIEW_SYSTEM);
         assert.ok(!peekSession(fork), "google-wire review minted no `|sub:` session (#4438 stateless passthrough)");
         assert.equal(getSession(CONV)?.stats.requests, 1, "raw key untouched by the google-wire review");
@@ -667,15 +710,18 @@ test("e2e cross-lane #3134/#4438: one dsh conversation id across google + openai
         // stateless — cross-lane consistency now means BOTH wires pass through
         // without touching any session state.
         const r3 = await fetch(openaiUrl, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 384_000, messages: [{ role: "system", content: REVIEW_SYSTEM }, { role: "user", content: "Conversation transcript (flattened):\nuser: build it again\nassistant: done\nDecide: risky?" }] }) });
-        assert.equal(r3.status, 200);
-        await r3.text();
+        await chatReply(r3, "review");
         assert.ok(!peekSession(fork), "openai-wire review also minted no `|sub:` session (cross-lane consistency under #4438)");
         assert.equal(getSession(CONV)?.stats.requests, 1, "main session still untouched");
 
         // Phase 4 — a google-wire main turn keeps the raw key.
-        const r4 = await fetch(googleUrl, { method: "POST", headers, body: JSON.stringify({ contents: gContents(12), systemInstruction: { parts: [{ text: MAIN_SYSTEM }] }, generationConfig: { maxOutputTokens: 64_000 } }) });
-        assert.equal(r4.status, 200);
-        await r4.text();
+        const contents = [
+            ...history.map(({ role, content }) => ({ role: role === "assistant" ? "model" : "user", parts: [{ text: content }] })),
+            { role: "model", parts: [{ text: firstReply.content }, { thought: true, text: firstReply.reasoning_content }] },
+            { role: "user", parts: [{ text: "continue" }] },
+        ];
+        const r4 = await fetch(googleUrl, { method: "POST", headers, body: JSON.stringify({ contents, systemInstruction: { parts: [{ text: MAIN_SYSTEM }] }, generationConfig: { maxOutputTokens: 64_000 } }) });
+        await googleReply(r4, "main");
         assert.equal(getSession(CONV)?.stats.requests, 2, "google-wire main turn keeps the raw key (persona attribution is wire-independent)");
 
         // Phase 5 — conversations map discipline (#970): the raw key keeps

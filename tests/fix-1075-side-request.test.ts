@@ -108,6 +108,8 @@ function maxRefNum(s: Session): number {
 }
 
 test("#1075 e2e openai-wire: 1-message side request neither wipes ref maps nor inflates the ref cursor", async () => {
+    // #9103: предварительная свёртка создаёт проверяемый блок только вне egress.
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const WINDOW = 10_000;
     const SID = "side-req-e2e-sess";
     const SUMMARY_TEXT =
