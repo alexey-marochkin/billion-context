@@ -300,7 +300,13 @@ async function verifyReleaseJobs(workflow) {
         requireJob(`static-gates (${os}, ${node})`);
       }
     }
-    const optional = new Set(["close-object-guard", "model-report-guard", "red-signal", "test"]);
+    const optional = new Set([
+      "close-object-guard",
+      "model-report-guard",
+      "red-signal",
+      "test",
+      "test (${{ matrix.os }}, ${{ matrix.node-version }}, ${{ matrix.shard }})",
+    ]);
     for (const job of jobs) if (!optional.has(job.name)) requireJob(job.name);
     if (green.size < 5) throw new Error(`${workflow} #${id}: не выполнен набор статических ворот`);
     return;

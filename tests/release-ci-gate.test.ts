@@ -70,8 +70,11 @@ const mock = http.createServer((req, res) => {
         names.push(`static-gates (${os}, ${v})`);
       }
       if (skipped === 'static-leg') names.pop();
+      names.push('test (${{ matrix.os }}, ${{ matrix.node-version }}, ${{ matrix.shard }})');
     }
-    const jobs = names.map(name => ({ name, conclusion: skipped === 'job' && id === 107 && name === 'e2e' ? 'skipped' : 'success',
+    const jobs = names.map(name => ({
+      name,
+      conclusion: (name.startsWith('test (') || (skipped === 'job' && id === 107 && name === 'e2e')) ? 'skipped' : 'success',
       steps: id === 102 && name === 'e2e' ? [
         { name: 'Gate on E2E upstream secrets', conclusion: 'success' },
         { name: 'Preflight', conclusion: skipped === 'no-secrets' ? 'skipped' : 'success' },
