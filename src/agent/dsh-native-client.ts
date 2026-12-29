@@ -1113,8 +1113,10 @@ function probeOrigin(onOrigin: (origin: string, key?: string) => void, onTheme?:
 // а UI чата (стриминг, готовые ответы, группировка промежуточных шагов turn-process,
 // копирование ответа и квитанции compress) получает очищенную экранную проекцию.
 const BILI_RES_ACP_PREFIX_RE = /^\x3cacp (?:dir="res" )?tokens="[0-9]+(?:\.[0-9]+)?K?" type="[^"<>\r\n]{1,64}"(?: time="\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")?\x3em\d{5,7}\x3c\/acp\x3e/;
-const BILI_ANCHOR_SUFFIX_RE = /(?:\x3cbili-anchor rid="[1-9]\d{0,14}"\x3e\x3c\/bili-anchor\x3e)+$/;
-const BILI_TOOL_ANCHOR_SUFFIX_RE = /(?:\r?\n)?(?:\x3cbili-anchor rid="[1-9]\d{0,14}"\x3e\x3c\/bili-anchor\x3e)+(?=\s*$)/;
+const BILI_ANCHOR_PATTERN = /\x3cbili-anchor rid="[1-9]\d{0,14}"\x3e\x3c\/bili-anchor\x3e/.source;
+const BILI_ANCHOR_SUFFIX_RE = new RegExp(`(?:${BILI_ANCHOR_PATTERN})+$`);
+const BILI_TOOL_ANCHOR_SUFFIX_RE = new RegExp(`(?:\\r?\\n)?(?:${BILI_ANCHOR_PATTERN})+(?=\\s*$)`);
+const BILI_REASONING_ANCHOR_RE = new RegExp(`^${BILI_ANCHOR_PATTERN}$`);
 const BILI_COMPRESS_RECEIPT_RE = /^\[Compress(?:ed|ion)\b/;
 
 function stripBiliAssistantDisplayText(text: string): string {
@@ -1124,7 +1126,24 @@ function stripBiliAssistantDisplayText(text: string): string {
     return next;
 }
 
-function stripBiliDisplayContentBlocks(content: readonly unknown[], mode: "assistant" | "compress-tool"): readonly unknown[] {
+type DisplayContentMode = "assistant" | "subagent-settled" | "compress-tool";
+
+// В #9471 якорь приходит отдельным блоком reasoning. Совпадение внутри рассуждения
+// или подписанного блока не подтверждает, что это служебная метка.
+function projectBiliDisplayBlock(block: Record<string, unknown>, mode: DisplayContentMode | "live-delta"): Record<string, unknown> {
+    const { type, text } = block;
+    if (typeof text !== "string" || !text || block.signature !== undefined || block.thoughtSignature !== undefined || block.thinkingSignature !== undefined) return block;
+    if ((mode === "assistant" && type === "reasoning") || (mode === "live-delta" && type === "reasoning-delta")) {
+        return BILI_REASONING_ANCHOR_RE.test(text) ? { ...block, text: "" } : block;
+    }
+    if (type !== (mode === "live-delta" ? "text-delta" : "text")) return block;
+    const cleaned = mode !== "compress-tool"
+        ? stripBiliAssistantDisplayText(text)
+        : text.includes("\x3cbili-anchor ") ? text.replace(BILI_TOOL_ANCHOR_SUFFIX_RE, "") : text;
+    return cleaned === text ? block : { ...block, text: cleaned };
+}
+
+function stripBiliDisplayContentBlocks(content: readonly unknown[], mode: DisplayContentMode): readonly unknown[] {
     let changed = false;
     const out: unknown[] = [];
     for (let i = 0; i < content.length; i++) {
@@ -1133,26 +1152,16 @@ function stripBiliDisplayContentBlocks(content: readonly unknown[], mode: "assis
             out.push(item);
             continue;
         }
-        const block = item as Record<string, unknown>;
-        if (block.type !== "text" || typeof block.text !== "string" || block.text.length === 0) {
-            out.push(item);
-            continue;
-        }
-        const cleaned = mode === "assistant"
-            ? stripBiliAssistantDisplayText(block.text)
-            : block.text.includes("\x3cbili-anchor ")
-                ? block.text.replace(BILI_TOOL_ANCHOR_SUFFIX_RE, "")
-                : block.text;
-        if (cleaned === block.text) {
+        const cleaned = projectBiliDisplayBlock(item as Record<string, unknown>, mode);
+        if (cleaned === item) {
             out.push(item);
             continue;
         }
         changed = true;
-        // Синтетический текстовый блок, состоявший только из <bili-anchor>/<acp>,
-        // удаляем из экранной копии, чтобы промежуточные шаги с вызовами инструментов
-        // штатно сворачивались внутрь блока хода turn-process и не оставляли пустых строк.
-        if (mode === "assistant" && cleaned.length === 0) continue;
-        out.push({ ...block, text: cleaned });
+        // В экранной копии убираем только опустевший служебный блок: иначе
+        // промежуточные вызовы инструментов не сворачиваются в turn-process.
+        if (mode !== "compress-tool" && cleaned.text === "") continue;
+        out.push(cleaned);
     }
     return changed ? out : content;
 }
@@ -1198,21 +1207,19 @@ function installBiliDisplayProjectionFilter(uiConversation: unknown): (() => voi
         let result: object = raw;
         const data = ev.data;
         if (data && typeof data === "object") {
-            if (ev.type === "assistant/live-chunk") {
+            if (ev.type === "user/message" && (data.source as { kind?: unknown } | undefined)?.kind === "subagent-settled"
+                && Array.isArray(data.content)) {
+                const cleaned = stripBiliDisplayContentBlocks(data.content, "subagent-settled");
+                if (cleaned !== data.content) result = { ...ev, data: { ...data, content: cleaned } };
+            } else if (ev.type === "assistant/live-chunk") {
                 const chunk = data.chunk as Record<string, unknown> | undefined;
                 if (chunk && typeof chunk === "object") {
-                    if (chunk.type === "text-delta" && typeof chunk.text === "string" && chunk.text.length > 0) {
-                        const cleaned = stripBiliAssistantDisplayText(chunk.text);
-                        if (cleaned !== chunk.text) {
-                            result = { ...ev, data: { ...data, chunk: { ...chunk, text: cleaned } } };
-                        }
-                    } else if (chunk.type === "block-end") {
-                        const block = chunk.block as Record<string, unknown> | undefined;
-                        if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string" && block.text.length > 0) {
-                            const cleaned = stripBiliAssistantDisplayText(block.text);
-                            if (cleaned !== block.text) {
-                                result = { ...ev, data: { ...data, chunk: { ...chunk, block: { ...block, text: cleaned } } } };
-                            }
+                    const end = chunk.type === "block-end";
+                    const block = end ? chunk.block as Record<string, unknown> | undefined : chunk;
+                    if (block && typeof block === "object") {
+                        const cleaned = projectBiliDisplayBlock(block, end ? "assistant" : "live-delta");
+                        if (cleaned !== block) {
+                            result = { ...ev, data: { ...data, chunk: end ? { ...chunk, block: cleaned } : cleaned } };
                         }
                     }
                 }

@@ -2597,7 +2597,7 @@ test("Проекция чата DSH: скрывает служебные мет�
     const assistantDef: FakeDef = {
         kind: "assistant-step",
         match(ev) {
-            if (ev.type === "assistant/live-chunk" || ev.type === "assistant/message" || ev.type === "tool/call" || ev.type === "tool/result") {
+            if (ev.type === "user/message" || ev.type === "assistant/live-chunk" || ev.type === "assistant/message" || ev.type === "tool/call" || ev.type === "tool/result") {
                 return { id: "1:1", role: "update" };
             }
             return null;
@@ -2651,7 +2651,7 @@ test("Проекция чата DSH: скрывает служебные мет�
 
     assert.equal(refreshCount, 1, "установка фильтра пересобирает живые проекции uiConversation");
 
-    const dispatch = (ev: Record<string, unknown>) => {
+    const dispatch = <T extends Record<string, unknown>>(ev: T): T => {
         const routes = uiConversation.events.forEvent(String(ev.type)) as Set<{ definition: FakeDef; match: (e: unknown) => unknown }>;
         for (const r of routes) {
             const res = r.match(ev);
@@ -2659,6 +2659,7 @@ test("Проекция чата DSH: скрывает служебные мет�
             const matchObj = { event: ev, role: "update", location: { kind: "step" } };
             r.definition.update({ start: matchObj, matches: [matchObj] }, matchObj);
         }
+        return seenEvents.at(-1) as T;
     };
 
     // 1. Живой стриминг: ведущий <acp dir="res"> срезается, чанк с одним <bili-anchor> становится пустым.
@@ -2753,7 +2754,82 @@ test("Проекция чата DSH: скрывает служебные мет�
         'Found: \x3cbili-anchor rid="7"\x3e\x3c/bili-anchor\x3e',
     );
 
-    // 5. Выгрузка плагина восстанавливает оригинальные методы и пересобирает реестр.
+    // 5. DSH переносит текст дочернего ответа в user/message между заголовком и диагностикой.
+    const anchor = rawLiveAnchor.data.chunk.text;
+    const prefix = '\x3cacp dir="res" tokens="1.2K" type="text" time="2026-12-29 01:02:03"\x3em00458\x3c/acp\x3e';
+    const markdown = `**Итог**\n\n\`\`\`xml\n${prefix}${anchor}\n\`\`\`\n${codeMention}`;
+    const report = {
+        type: "user/message",
+        data: {
+            role: "user", source: { kind: "subagent-settled", form: "notice", summary: "Отчёт" },
+            content: [
+                { type: "text", text: "Отчёт" },
+                { type: "text", text: "Its closing message:" },
+                { type: "text", text: prefix + markdown },
+                { type: "text", text: anchor },
+                { type: "text", text: "Диагностика" },
+            ],
+        },
+    };
+    const originalReport = structuredClone(report);
+    const projected = dispatch(report);
+    assert.deepEqual(Array.from(projected.data.content, b => b.text), ["Отчёт", "Its closing message:", markdown, "Диагностика"]);
+    assert.equal(projected.data.source, report.data.source);
+    assert.deepEqual(report, originalReport);
+    const joined = { ...report, data: { ...report.data, content: [{ type: "text", text: prefix + markdown + anchor }] } };
+    assert.equal(dispatch(joined).data.content[0]!.text, markdown);
+    const split = { ...report, data: { ...report.data, content: [{ type: "text", text: prefix }, { type: "text", text: markdown }] } };
+    assert.deepEqual(Array.from(dispatch(split).data.content, b => b.text), [markdown]);
+    for (const kind of ["user", "agent-message", "compact-checkpoint", undefined]) {
+        const other = { ...report, data: { ...report.data, source: kind ? { kind } : undefined } };
+        assert.equal(dispatch(other), other, "похожий текст без источника subagent-settled не меняется");
+    }
+    const otherBlocks = { ...report, data: { ...report.data, content: [
+        { type: "text", text: prefix.replace('dir="res"', 'dir="req"') + markdown },
+        { type: "text", text: `Пример: ${anchor} внутри строки` },
+        { type: "reasoning", text: anchor },
+        { type: "image", text: anchor },
+    ] } };
+    assert.equal(dispatch(otherBlocks), otherBlocks);
+
+    // 6. В #9471 якорь — отдельный блок reasoning, а не произвольное вхождение в рассуждение.
+    const protectedBlocks = [
+        { type: "reasoning", text: `Проверяю ${anchor}` },
+        { type: "reasoning", text: prefix + markdown },
+        { type: "reasoning", text: anchor.replace('rid="458"', 'rid="0"') },
+        { type: "reasoning", text: anchor, signature: "signed" },
+        { type: "reasoning", text: anchor, thoughtSignature: "signed" },
+        { type: "reasoning", text: anchor, thinkingSignature: "signed" },
+        { type: "tool-call", name: "write", arguments: anchor },
+    ];
+    const reasoning = { type: "reasoning", text: anchor };
+    const delta = { type: "reasoning-delta", index: 1, text: anchor };
+    const reply = { type: "assistant/message", data: {
+        message: { role: "assistant", content: [...protectedBlocks, reasoning] }, stream: [delta],
+    } };
+    const originalReply = structuredClone(reply);
+    const visible = dispatch(reply);
+    assert.equal(visible.data.message.content.length, protectedBlocks.length);
+    protectedBlocks.forEach((block, i) => assert.equal(visible.data.message.content[i], block));
+    assert.equal(visible.data.stream, reply.data.stream);
+    assert.deepEqual(reply, originalReply);
+    const live = { type: "assistant/live-chunk", data: { chunk: delta } };
+    const end = { type: "assistant/live-chunk", data: { chunk: { type: "block-end", index: 1, block: reasoning } } };
+    assert.equal(dispatch(live).data.chunk.text, "");
+    assert.equal(dispatch(end).data.chunk.block.text, "");
+    assert.equal(delta.text, anchor);
+    assert.equal(reasoning.text, anchor);
+    for (const chunk of [
+        { ...delta, text: `\`${anchor}\`` },
+        { ...delta, text: anchor.slice(0, -1) },
+        { ...delta, signature: "signed" },
+        ...protectedBlocks.map(block => ({ ...end.data.chunk, block })),
+    ]) {
+        const event = { type: "assistant/live-chunk", data: { chunk } };
+        assert.equal(dispatch(event), event, "поток не меняет код, неполные метки, подписи и обычные рассуждения");
+    }
+
+    // 7. Выгрузка плагина восстанавливает оригинальные методы и пересобирает реестр.
     for (const fn of cleanups.splice(0).reverse()) fn();
     assert.equal(refreshCount, 2);
     dispatch(rawLiveAnchor);
