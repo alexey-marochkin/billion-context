@@ -82,7 +82,7 @@ import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
 import { configureSessionGate, gateAllowsSession, readSessionGateRemote, writeSessionGate, _resetSessionGateForTest } from "./dsh-session-gate.js";
-import { checkpointKey, dropInheritedAnchors, hasFreshAnchor, registerHandoff, scopedHandoff, splitBytes } from "./dsh-handoff.js";
+import { checkpointKey, dropInheritedAnchors, hasFreshAnchor, inputBudget, registerHandoff, scopedHandoff, splitBytes } from "./dsh-handoff.js";
 import { probeDshHostHandles } from "./dsh-api-probe.js";
 export { sideShapedBody } from "./fork-adopt.js";
 export { mediaBytesOfWireBody } from "./media-bytes.js";
@@ -2137,7 +2137,8 @@ function registerDshCompaction(ctx: PluginContext, russian: () => boolean): void
         const window = nextModel?.contextWindow;
         if (!window || window >= previous.contextWindow) return config;
         const reserved = config.maxTokens ?? nextModel.maxOutput ?? 0;
-        const target = Math.floor(Math.min(0.8 * window, window - Math.min(reserved, window / 2)));
+        const target = config.provider === "antigravity-acp" ? inputBudget(window, reserved, config.provider)
+            : Math.floor(Math.min(0.8 * window, window - Math.min(reserved, window / 2)));
         const route = overrides.get(session) ?? { provider: previous.provider, model: previous.model };
         try {
             await compactDsh(checkpointKey(session.id, session.deriveMessages?.()), route, target, signal, russian());

@@ -182,9 +182,11 @@ export function dropInheritedAnchors(payload: Record<string, unknown>, inherited
 }
 
 // Для небольших моделей нельзя вычитать фиксированный запас в 65536 из окна того же размера.
-export function inputBudget(window: number, output: number): number {
+export function inputBudget(window: number, output: number, provider?: string): number {
     const room = window - output;
     if (!Number.isFinite(room) || output < 0 || room <= 0) throw new Error("Нет места для входа после резерва ответа DSH");
+    // Размер отдельной передачи контролирует адаптер ACP, а не бюджет окна модели.
+    if (provider === "antigravity-acp") return room;
     return Math.floor(Math.min(window * 0.8, room - Math.min(65536, room * 0.1)));
 }
 
@@ -371,7 +373,7 @@ export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary
         const cap = window ?? lastWindow;
         if (!cap) return false;
         const maxTokens = agent.options?.maxTokens ?? (previous.adapterDefaults?.maxTokens ? model?.maxOutput : previous.config.maxTokens ?? model?.maxOutput);
-        const budget = inputBudget(cap, maxTokens ?? 0);
+        const budget = inputBudget(cap, maxTokens ?? 0, target.provider);
         const header = { tools: previous.tools, config: { provider: target.provider, model: target.model } };
         const measure = () => meter.measure(session, header);
         const before = measure();
@@ -379,8 +381,7 @@ export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary
         checked.set(session, signal);
         const acp = target.provider === "antigravity-acp";
         const pressure = before.totalTokens + pendingTokens;
-        const coldAcp = acp && (changed || firstStep) && before.totalTokens > 30000;
-        if (!overflow && pressure < budget && !coldAcp) return false;
+        if (!overflow && (acp ? pressure <= budget : pressure < budget)) return false;
         const messages = before.nodes.map(n => session.deriveEventMessage(session.eventAt(n.seq)));
         const last = messages.findLast(m => m?.role === "assistant")?.source;
         const retrySwitch = last?.provider && (last.provider !== target.provider || last.model !== target.model);
@@ -400,10 +401,7 @@ export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary
         const generation = session.surface.replaceGeneration;
         const retain = overflow ? 0 : Math.min(acp ? 5000 : 128000, Math.floor((budget - pendingTokens) * 0.16));
         const pendingUser = pending.some(m => m.source?.kind === "user");
-        // Если мал только байтовый бюджет холодного ACP, не пытаемся сжимать короткие диалоги
-        // ради уже защищённых инструкций, инструментов или одной предыдущей контрольной точки.
-        const optional = !overflow && pressure < budget;
-        const range = handoffRange(before.nodes, messages, retain, pendingUser) ?? (optional ? undefined : handoffRange(before.nodes, messages, 0, pendingUser));
+        const range = handoffRange(before.nodes, messages, retain, pendingUser) ?? handoffRange(before.nodes, messages, 0, pendingUser);
         if (!range) {
             if (!overflow && pressure >= budget) throw new Error("Нет безопасного диапазона для сжатия до смены модели");
             return false;
@@ -412,8 +410,6 @@ export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary
         const end = before.nodes.findIndex(n => n.seq === range.end);
         const span = before.nodes.slice(start, end + 1);
         const tokens = span.reduce((sum, n) => sum + n.tokens, 0);
-        const fresh = span.reduce((sum, n, i) => sum + (messages[start + i]?.source?.kind === "compact-checkpoint" ? 0 : n.tokens), 0);
-        if (optional && (fresh < 5000 || tokens < 12000)) return false;
         if (pressure - tokens >= budget) throw new Error("Защищённые сообщения и инструменты не помещаются в бюджет выбранной модели.");
         const available = Math.floor((budget - (pressure - tokens)) * 0.8);
         const job: Job = { sid: session.id, signal, override: overrides.get(session), summarize, info, log, used: false,
@@ -423,7 +419,7 @@ export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary
         const after = measure().totalTokens + pendingTokens;
         if (session.surface.replaceGeneration <= generation || after >= pressure) throw new Error("Нет подтверждённого уменьшения контекста");
         log(`DSH handoff: ${overflow ? "overflow" : "switch"} ${pressure} → ${after}, target=${budget}, checkpoint=${job.used}`);
-        if (after >= budget) throw new Error(`После сжатия требуется ~${after} токенов, доступно ${budget}. Уменьшите новый запрос или выберите большее окно.`);
+        if (acp ? after > budget : after >= budget) throw new Error(`После сжатия требуется ~${after} токенов, доступно ${budget}. Уменьшите новый запрос или выберите большее окно.`);
         return true;
     }
     ctx.on?.("agent/pre-step", async (raw: unknown, next: () => unknown) => {
@@ -444,7 +440,10 @@ export function registerHandoff(ctx: Host, info: Job["info"], summarize: Summary
     async function recover(step: Step, code: string | undefined, next: () => unknown) {
         const session = step.agent?.session;
         const key = `${step.turn}:${step.step}`;
-        if (!session || code !== "CONTEXT_WINDOW_EXCEEDED" || step.signal.aborted || recovered.get(session) === key) return next();
+        if (!session || step.signal.aborted || recovered.get(session) === key) return next();
+        // Адаптер проверяет байтовый предел после упаковки всей истории, до отправки prompt.
+        const acpRejected = code === "AGY_PROMPT_TOO_LARGE" && session.requestHeader?.()?.config?.provider === "antigravity-acp";
+        if (code !== "CONTEXT_WINDOW_EXCEEDED" && !acpRejected) return next();
         recovered.set(session, key);
         try {
             if (await run(step, [], true)) return { kind: "retry" };

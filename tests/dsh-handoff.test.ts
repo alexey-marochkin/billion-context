@@ -224,26 +224,34 @@ test("DSH: внутри длинного шага сохраняем после�
     assert.equal(handoffRange(nodes.slice(0, 4), messages.slice(0, 4), 0), undefined);
 });
 
-test("DSH: после перезапуска проверяем тот же ACP один раз, выключенный чат не трогаем", async () => {
+test("DSH: при открытии и смене модели ACP сжимаем только сверх доступного входа с учётом очереди", async () => {
     const target = { provider: "antigravity-acp", model: "gemini" };
     const messages = [old, { role: "assistant", content: [text("вывод")] }, latest];
     const nodes = messages.map((_, seq) => ({ seq, tokens: 30000 }));
     const events = new Map<string, (raw: unknown, next: () => unknown) => unknown>();
     let runs = 0;
-    const meter = { measure: () => ({ nodes, totalTokens: runs ? 30000 : 90000 }), estimateMessage: () => 1 };
+    let pending = 1;
+    const meter = { measure: () => ({ nodes, totalTokens: runs ? 30000 : 90000 }), estimateMessage: () => pending };
     const services = new Map<string, unknown>([["tokenMeter", meter], ["compaction", {
         compactRegion: () => { runs++; session.surface.replaceGeneration++; },
     }]]);
     const session = { id: "open", requestHeader: () => ({ config: target }), deriveEventMessage: (seq: number) => messages[seq],
         eventAt: (seq: number) => seq, surface: { replaceGeneration: 0 } };
     registerHandoff({ get: key => services.get(key), on: (name, fn) => { events.set(name, fn); } },
-        async () => ({ contextWindow: 1000000 }), async () => "test", new WeakMap(), () => {}, async id => id === "open");
+        async () => ({ contextWindow: 100000, maxOutput: 8000 }), async () => "test", new WeakMap(), () => {}, async id => id === "open");
     const step = (s: typeof session) => events.get("agent/pre-step")!({ agent: { session: s }, modelSelection: target, step: 1,
         signal: new AbortController().signal }, () => ({ kind: "enter", messages: [user("новый ввод")] }));
-    await step({ ...session, id: "closed" });
-    assert.equal(runs, 0);
     await step(session);
-    assert.equal(runs, 1);
+    assert.equal(runs, 0, "повторное открытие ACP не требует сводки");
+    const switched = { ...session, requestHeader: () => ({ config: { provider: "chatgpt-codex", model: "astra" } }) };
+    pending = 2000;
+    await step(switched);
+    assert.equal(runs, 0, "ровно 92000 входных токенов помещаются");
+    pending++;
+    await step({ ...switched, id: "closed" });
+    assert.equal(runs, 0);
+    await step(switched);
+    assert.equal(runs, 1, "очередь превысила бюджет входа");
     await step(session);
     assert.equal(runs, 1);
 });
@@ -297,6 +305,29 @@ test("DSH: повтор только при переполнении, один �
     assert.deepEqual(await finish({ kind: "error", failure }), { kind: "retry" });
     assert.equal(await finish({ kind: "error", failure }), "next");
     assert.equal(await events.get("agent/request-error")!({ ...step, failure }, () => "next"), "next");
+    assert.equal(session.surface.replaceGeneration, 1);
+});
+
+test("DSH: отказ адаптера по размеру до отправки разрешает один повтор только для ACP", async () => {
+    const config = { provider: "antigravity-acp", model: "gemini" };
+    const events = new Map<string, (raw: unknown, next: () => unknown) => unknown>();
+    const messages = [old, { role: "assistant", content: [text("ответ")] }, latest];
+    const nodes = messages.map((_, seq) => ({ seq, tokens: 30000 }));
+    const session = { id: "acp", surface: { replaceGeneration: 0 }, requestHeader: () => ({ config }),
+        deriveEventMessage: (seq: number) => messages[seq], eventAt: (seq: number) => seq };
+    const meter = { measure: () => ({ nodes, totalTokens: session.surface.replaceGeneration ? 30000 : 90000 }) };
+    const engine = { compactRegion: () => { session.surface.replaceGeneration++; } };
+    registerHandoff({ get: key => key === "tokenMeter" ? meter : key === "compaction" ? engine : undefined,
+        on: (name, fn) => { events.set(name, fn); } }, async () => ({ contextWindow: 1000000 }),
+        async () => "test", new WeakMap(), () => {}, async () => true);
+    const step = { agent: { session }, turn: 1, step: 1, signal: new AbortController().signal, config };
+    const failure = { code: "AGY_PROMPT_TOO_LARGE" };
+    const finish = () => events.get("agent/request-finish")!({ ...step, reason: { kind: "error", failure } }, () => "next");
+    config.provider = "other";
+    assert.equal(await finish(), "next");
+    config.provider = "antigravity-acp";
+    assert.deepEqual(await finish(), { kind: "retry" });
+    assert.equal(await finish(), "next");
     assert.equal(session.surface.replaceGeneration, 1);
 });
 
