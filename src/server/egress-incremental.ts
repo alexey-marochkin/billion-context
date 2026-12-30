@@ -106,8 +106,9 @@ function isZcodeMemoryLane(lane: InternalFallbackLane): boolean {
 /**
  * A plugin-bound session whose live plugin lane died (#2155 self-heal degrades
  * to proxy). The payload is whatever the host last sent while the plugin lane
- * was unhealthy — not a trustworthy echo of the session — so it keeps the
- * record-only (unarmed) behavior rather than being paired against the ledger.
+ * was unhealthy — not a trustworthy echo of the session — so it stays unarmed
+ * and is not recorded at all (#9704 retired record-only turns) rather than
+ * being paired against the ledger.
  */
 function isDegradedPluginLane(lane: InternalFallbackLane): boolean {
     return lane.degraded;
@@ -335,6 +336,18 @@ function threadsProbeHit(deltaMessages: readonly unknown[], systemText: string, 
         bodySystemText: systemText,
         threads: { deltaMessages, systemText },
     };
+}
+
+/** #9667 (review B1): can the spine's fresh re-parse + authority-seam route
+ *  handle a corrupt-ledger failure on this probe hit? The threads-continue
+ *  shape cannot: its body is "" (legacyIncrBodySource — nothing to re-parse),
+ *  and its typed EgressStateCorruptError may be the #9214 M2 policy reject on
+ *  a READABLE (empty) ledger, which must stay loud (the pre-fix behavior)
+ *  rather than crash the re-parse into an opaque 502. The spine consumes this
+ *  as an opaque fact — the threads vocabulary stays in this module (lane
+ *  spine hygiene: protocol-shaped knowledge lives where the protocol lives). */
+export function incrHitIsSeamReparsable(hit: IncrProbeHit): boolean {
+    return hit.threads === undefined;
 }
 
 /** Coarse gate inputs the caller (handle) resolves; the probe itself stays
@@ -624,7 +637,18 @@ function extractBodyLead(
             return null;
         }
     }
-    // anthropic: the prepare leg keeps the live top-level parsed.system.
+    if (protocol === "anthropic") {
+        // anthropic carries the system as a top-level field (a string or an array
+        // of text blocks). Extract it HERE so the incremental path serves the
+        // CURRENT body's system — the same source the threads arm already uses
+        // (extractSystem(synth.system), see the probe's threads hit above). The
+        // old "" assumed a "prepare leg" would keep the live head, but lane-run
+        // only consults the prepare leg (inA.toCore) when incrView is undefined;
+        // on every incremental turn (bootstrap / anchored / fork) the client
+        // system was dropped from the booked head. That is the #1876 regression
+        // that surfaced once #9633 retired the full-parse fallback.
+        return { systemText: extractSystem(synth.system as AnthropicRequestBody["system"]) };
+    }
     return { systemText: "" };
 }
 
@@ -1152,7 +1176,12 @@ export function assembleIncrementalView(opts: {
         view = st.egressStateView(sessionId);
     } catch (err) {
         // #9130 ruling: the full-table-load assertion keeps its identity — no conversion.
-        if (err instanceof EgressFullTableLoadError || err instanceof EgressStateCorruptError) throw err;
+        if (err instanceof EgressFullTableLoadError) throw err;
+        // #9667: a CORRUPT ledger is not an assembler failure — it is the
+        // authority seam's signal (#7574). Propagate the typed error so the lane
+        // can route the turn to the seam (latch + loud reject when armed) instead
+        // of a plain assembler 500 the operator cannot see.
+        if (err instanceof EgressStateCorruptError) throw err;
         log("error", "[incr] egress state view failed — hard fail");
         throw new IncrementalResendError(`incremental resend: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1482,7 +1511,12 @@ function assembleBootstrapView(opts: {
         view = st.egressStateView(sessionId);
     } catch (err) {
         // #9130 ruling: the full-table-load assertion keeps its identity — no conversion.
-        if (err instanceof EgressFullTableLoadError || err instanceof EgressStateCorruptError) throw err;
+        if (err instanceof EgressFullTableLoadError) throw err;
+        // #9667: a CORRUPT ledger is not an assembler failure — it is the
+        // authority seam's signal (#7574). Propagate the typed error so the lane
+        // can route the turn to the seam (latch + loud reject when armed) instead
+        // of a plain assembler 500 the operator cannot see.
+        if (err instanceof EgressStateCorruptError) throw err;
         log("error", "[incr] egress state view failed — hard fail");
         throw new IncrementalResendError(`incremental bootstrap: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }

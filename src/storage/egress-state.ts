@@ -1597,15 +1597,11 @@ export function egressConversationAtOpSeq(
  *  The system row (rid 0) is raw text, not JSON — never stamped; a row whose
  *  bytes are not a JSON object is left as-is (the nonce is a key INSIDE the
  *  JSON, and production message rows always are one). */
-const EGRESS_WRITE_NONCE_KEY = "_wn";
-
-// Для сравнения повторного рендера убираем только метку записи верхнего уровня (#9666).
-// Не изменяем сам журнал, вложенные поля, аргументы инструментов и байты без метки.
-export function omitWriteNonce(record: Record<string, unknown>): boolean {
-    const nonce = record[EGRESS_WRITE_NONCE_KEY];
-    if (typeof nonce !== "number" || !Number.isInteger(nonce) || nonce < 1 || nonce >= 2 ** 31) return false;
-    return delete record[EGRESS_WRITE_NONCE_KEY];
-}
+// #9682: exported so the comparison seam (egress-view.ts — the comparator
+// behind isTagOnlyU) strips the SAME key by name: a kernel re-render of a
+// booked row (the fold's carrier anchor) comes back WITHOUT the nonce, and a
+// nonce-only asymmetry is server-managed metadata, never content.
+export const EGRESS_WRITE_NONCE_KEY = "_wn";
 
 function egressContentBytes(bytes: string): string {
     if (!bytes.includes('"_wn"')) return bytes;
@@ -1613,11 +1609,13 @@ function egressContentBytes(bytes: string): string {
     try { value = JSON.parse(bytes); } catch { return bytes; }
     if (!value || typeof value !== "object" || Array.isArray(value)) return bytes;
     const record = value as Record<string, unknown>;
-    return omitWriteNonce(record) ? JSON.stringify(record) : bytes;
+    const nonce = record[EGRESS_WRITE_NONCE_KEY];
+    if (typeof nonce !== "number" || !Number.isInteger(nonce) || nonce < 1 || nonce >= 2 ** 31) return bytes;
+    delete record[EGRESS_WRITE_NONCE_KEY];
+    return JSON.stringify(record);
 }
 
-// #9672: общая проверка для обычного хода, полной и инкрементальной свёртки.
-// Системная строка хранит произвольный текст, а не JSON записи сообщения.
+// #9672: общая проверка для обычного хода, полной и инкрементальной свёртки до слияния PR #9672 в upstream.
 export function egressContentEq(prev: EgressViewRow, nextBytes: string): boolean {
     if (prev.bytes === nextBytes) return true;
     return prev.rid !== 0 && prev.msgid !== EGRESS_SYSTEM_MSGID
