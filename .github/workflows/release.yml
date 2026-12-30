@@ -108,6 +108,7 @@ jobs:
             dsh-handoff \
             dsh-persona-fingerprint \
             dsh-settings-ui \
+            responses-egress-reasoning \
             egress-fold-sidecar-u-9682 \
             egress-write-nonce \
             egress-rid-restart-e2e \

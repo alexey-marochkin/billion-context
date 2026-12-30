@@ -102,6 +102,7 @@ jobs:
             dsh-persona-fingerprint \
             dsh-checkpoint-resume-e2e \
             dsh-responses-budget-e2e \
+            responses-egress-reasoning \
             dsh-fold \
             dsh-handoff \
             egress-fold-sidecar-u-9682 \

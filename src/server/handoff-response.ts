@@ -15,6 +15,7 @@ import { RESPONSES_REANCHOR_KEY } from "./responses-delta-lane.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { renderAnchorTag } from "./egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./egress-incremental.js";
+import { recordSessionResponsesReplyItems } from "../responses-tool-output.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
@@ -138,6 +139,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     // A capture part keeps its ledger identity across save() calls. Keys are
     // local to this reply, so identical text in a new turn still gets a new RID.
     const recordedParts = new Map<string, { rid: number; tag: string | null; message: CoreMessage }>();
+    // Исходные wire-элементы Responses по ключу слота для привязки к rid после записи ответа.
+    const rawResponsesByKey = new Map<string, unknown>();
     let saved = false;
     // #8936 (review fix): content changed since the last save() — any put()
     // (append/tool/replace) sets it. The saved gate below must not freeze the
@@ -260,6 +263,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         if (deferred) clearEgressPending(egressPendingHandle);
         discarded = true;
         messages.clear();
+        rawResponsesByKey.clear();
     };
     const messageSize = (message: CoreMessage, textBytes = Buffer.byteLength(message.text ?? "")): number =>
         textBytes + Buffer.byteLength(message.toolName ?? "") + Buffer.byteLength(message.toolCallId ?? "") + 128;
@@ -308,6 +312,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             }
             const previous = [...messages.entries()];
             messages.clear();
+            rawResponsesByKey.clear();
             bytes = 0;
             const reserved = new Set(keys?.values());
             for (const [i, m] of next.entries()) {
@@ -324,6 +329,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                     }
                 }
                 put(key, { id: `reply_${key}`, role: "assistant", contentType: m.contentType, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId });
+                const rawItem = (m as BiliMessage).rawResponsesItem;
+                if (rawItem !== undefined && !discarded) rawResponsesByKey.set(key, rawItem);
             }
         },
         discard,
@@ -698,6 +705,17 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                             for (const wireKey of allKeys) {
                                 const rec = recordedParts.get(wireKey);
                                 if (rec !== undefined && liveRids.has(rec.rid)) lastBookedRid = rec.rid;
+                            }
+                            if (rawResponsesByKey.size > 0) {
+                                const replySidecars: Array<{ rid: number; raw: unknown }> = [];
+                                for (const wireKey of allKeys) {
+                                    const rec = recordedParts.get(wireKey);
+                                    const raw = rawResponsesByKey.get(wireKey);
+                                    if (rec !== undefined && raw !== undefined && liveRids.has(rec.rid)) {
+                                        replySidecars.push({ rid: rec.rid, raw });
+                                    }
+                                }
+                                recordSessionResponsesReplyItems(session, replySidecars);
                             }
                             // #9076: persist the last anchor this reply issued, so the
                             // incremental-resend anchor check compares the client anchor

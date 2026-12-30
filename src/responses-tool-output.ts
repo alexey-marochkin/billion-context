@@ -1,16 +1,111 @@
+import { createHash } from "node:crypto";
+import type http from "node:http";
 import type { CoreMessage } from "acp-kernel";
 import { coreToResponses, patchResponsesInput, responsesToCore, type BiliMessage, type ResponseContentPart, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import { isRenderedSummaryMessage } from "acp-kernel";
+import { EGRESS_R_ROOT_RE } from "./storage/egress-state.js";
+import { LEADING_ACP_TAG_RE } from "./storage/egress-view.js";
 import { systemToUser } from "./util.js";
 
 const responsesPartBinding = Symbol("responsesPartBinding");
 const responsesSlotBinding = Symbol("responsesSlotBinding");
+// Помечает запись рассуждения из egress без подписи провайдера, которую нельзя превращать в сообщение ассистента.
+const omittedResponsesReasoning = Symbol("omittedResponsesReasoning");
+// Верхняя граница числа кэшируемых wire-элементов Responses в памяти одной активной сессии.
+const MAX_CACHED_RESPONSES_ITEMS = 4096;
+// Шаблон синтетического 16-символьного хеша canonicalOpaqueSeed для пустых рассуждений Responses.
+const OPAQUE_REASONING_SEED_RE = /^[0-9a-f]{16}$/;
 type PartBoundMessage = CoreMessage & {
     [responsesPartBinding]?: { source: ResponseInputItem; part: ResponseContentPart; sourceId: string; egressPlaneOn: boolean };
 };
 type SlotBoundMessage = CoreMessage & {
     [responsesSlotBinding]?: number;
 };
+type OmittedReasoningItem = ResponseInputItem & {
+    [omittedResponsesReasoning]?: boolean;
+};
+
+interface CachedResponsesEntry {
+    item: ResponseInputItem;
+    groupId?: number;
+}
+
+interface SessionResponsesSidecars {
+    scope?: string;
+    nextGroupId: number;
+    byRid: Map<number, CachedResponsesEntry>;
+    groupRids: Map<number, readonly number[]>;
+}
+
+// Привязывает исходные wire-элементы Responses к объекту живой сессии без утечек после её выгрузки.
+const sessionResponsesSidecars = new WeakMap<object, SessionResponsesSidecars>();
+
+/** Возвращает или инициализирует хранилище wire-элементов Responses для указанного объекта сессии. */
+function getSessionResponsesSidecars(session: object): SessionResponsesSidecars {
+    let state = sessionResponsesSidecars.get(session);
+    if (!state) {
+        state = { nextGroupId: 0, byRid: new Map(), groupRids: new Map() };
+        sessionResponsesSidecars.set(session, state);
+    }
+    return state;
+}
+
+/** Извлекает числовой серверный rid из идентификатора сообщения формата r<rid>. */
+function parseEgressRid(id: string | undefined): number | undefined {
+    if (typeof id !== "string" || !EGRESS_R_ROOT_RE.test(id)) return undefined;
+    const rid = Number(id.slice(1));
+    return Number.isSafeInteger(rid) && rid > 0 ? rid : undefined;
+}
+
+/** Вычисляет ключ области действия подписей Responses (модель и учётная запись/токен), сбрасывающий кэш при их смене. */
+function responsesSignatureScope(model: string | undefined, headers: http.IncomingHttpHeaders | undefined): string {
+    const firstHeader = (val: string | string[] | undefined): string =>
+        Array.isArray(val) ? (val[0] ?? "") : (val ?? "");
+    const account = firstHeader(headers?.["chatgpt-account-id"]);
+    const auth = firstHeader(headers?.authorization) || firstHeader(headers?.["api-key"]);
+    const authDigest = auth ? createHash("sha256").update(auth).digest("hex").slice(0, 16) : "";
+    return `${model ?? ""}\0${account}\0${authDigest}`;
+}
+
+/** Проверяет, что блок reasoning пришёл из журнала egress без подлинного подписанного wire-элемента Responses. */
+function isUnsignedEgressReasoning(message: CoreMessage): boolean {
+    if (message.contentType !== "reasoning" || (message as BiliMessage).rawResponsesItem !== undefined) return false;
+    if (parseEgressRid(message.id) !== undefined) return true;
+    const text = (message.text ?? "").trim();
+    return text.length === 0 || LEADING_ACP_TAG_RE.test(text) || OPAQUE_REASONING_SEED_RE.test(text);
+}
+
+/** Ограничивает размер кэша wire-элементов сессии, удаляя самые старые записи и их группы ответа. */
+function trimResponsesSidecarCache(state: SessionResponsesSidecars): void {
+    while (state.byRid.size > MAX_CACHED_RESPONSES_ITEMS) {
+        const oldestRid = state.byRid.keys().next().value;
+        if (oldestRid === undefined) break;
+        const evicted = state.byRid.get(oldestRid);
+        state.byRid.delete(oldestRid);
+        if (evicted?.groupId !== undefined) state.groupRids.delete(evicted.groupId);
+    }
+}
+
+/** Сохраняет исходные wire-элементы одного завершённого ответа Responses по присвоенным rid как связанную группу. */
+export function recordSessionResponsesReplyItems(
+    session: object,
+    entries: ReadonlyArray<{ rid: number; raw: unknown }>,
+): void {
+    const valid = entries.filter(
+        (e): e is { rid: number; raw: ResponseInputItem } =>
+            Number.isSafeInteger(e.rid) && e.rid > 0 && typeof e.raw === "object" && e.raw !== null,
+    );
+    if (valid.length === 0) return;
+    const state = getSessionResponsesSidecars(session);
+    const groupId = valid.length > 1 ? ++state.nextGroupId : undefined;
+    if (groupId !== undefined) {
+        state.groupRids.set(groupId, valid.map((e) => e.rid));
+    }
+    for (const entry of valid) {
+        state.byRid.set(entry.rid, { item: entry.raw, groupId });
+    }
+    trimResponsesSidecarCache(state);
+}
 
 export function responsesToolImageParts(item: unknown): ResponseContentPart[] | undefined {
     if (typeof item !== "object" || item === null) return undefined;
@@ -322,10 +417,126 @@ function seedItemForProjection(message: BiliMessage, customToolCallIds: Set<stri
                 arguments: message.text ?? "",
             } as ResponseInputItem;
         }
+        if (raw.type === "custom_tool_call" && message.toolCallId !== undefined) {
+            return {
+                ...raw,
+                name: message.toolName ?? String(raw.name ?? "unknown"),
+                call_id: message.toolCallId,
+                input: message.text ?? "",
+            } as ResponseInputItem;
+        }
         return raw;
+    }
+    if (isUnsignedEgressReasoning(message)) {
+        return { type: "reasoning", [omittedResponsesReasoning]: true } as OmittedReasoningItem;
     }
     const generated = coreToResponses([message], customToolCallIds);
     return generated[0] ?? ({ type: "message", role: message.role === "assistant" ? "assistant" : "user", content: message.text ?? "" } as ResponseInputItem);
+}
+
+/** Восстанавливает сохранённые wire-элементы Responses для живых rid сессии с учётом модели, аккаунта и целостности групп. */
+export function hydrateSessionResponsesSidecars(opts: {
+    session: object;
+    model: string | undefined;
+    headers: http.IncomingHttpHeaders | undefined;
+    core: BiliMessage[];
+    projection?: ResponsesProjection;
+    originalMessages?: BiliMessage[];
+}): { core: BiliMessage[]; projection?: ResponsesProjection; originalMessages?: BiliMessage[] } {
+    const state = getSessionResponsesSidecars(opts.session);
+    const nextScope = responsesSignatureScope(opts.model, opts.headers);
+    if (state.scope !== undefined && state.scope !== nextScope) {
+        state.byRid.clear();
+        state.groupRids.clear();
+    }
+    state.scope = nextScope;
+
+    const rememberFrom = (msgs: readonly BiliMessage[] | undefined): void => {
+        if (!msgs) return;
+        for (const m of msgs) {
+            const rid = parseEgressRid(m.id);
+            const raw = m.rawResponsesItem as ResponseInputItem | undefined;
+            if (rid !== undefined && raw !== undefined && !state.byRid.has(rid)) {
+                state.byRid.set(rid, { item: raw });
+            }
+        }
+    };
+    rememberFrom(opts.projection?.msgs);
+    rememberFrom(opts.core);
+    trimResponsesSidecarCache(state);
+
+    if (state.byRid.size === 0) {
+        return { core: opts.core, projection: opts.projection, originalMessages: opts.originalMessages };
+    }
+
+    const liveRids = new Set<number>();
+    for (const m of opts.core) {
+        const rid = parseEgressRid(m.id);
+        if (rid !== undefined) liveRids.add(rid);
+    }
+
+    const resolveRaw = (m: BiliMessage): ResponseInputItem | undefined => {
+        if (m.rawResponsesItem !== undefined) return m.rawResponsesItem as ResponseInputItem;
+        const rid = parseEgressRid(m.id);
+        if (rid === undefined) return undefined;
+        const cached = state.byRid.get(rid);
+        if (!cached) return undefined;
+        if (cached.groupId !== undefined) {
+            const group = state.groupRids.get(cached.groupId);
+            const intact = group !== undefined && group.every((r) => liveRids.has(r));
+            if (!intact) {
+                if (m.contentType === "reasoning") return undefined;
+                const { id: _omittedId, ...withoutId } = cached.item as Record<string, unknown>;
+                return withoutId as ResponseInputItem;
+            }
+        }
+        return cached.item;
+    };
+
+    const hydrateList = (msgs: BiliMessage[]): { list: BiliMessage[]; changed: boolean } => {
+        let changed = false;
+        const list = msgs.map((m) => {
+            if (m.rawResponsesItem !== undefined) return m;
+            const raw = resolveRaw(m);
+            if (!raw) return m;
+            changed = true;
+            const copy: BiliMessage = { ...m, rawResponsesItem: raw };
+            const bind = (m as SlotBoundMessage)[responsesSlotBinding];
+            if (bind !== undefined) (copy as SlotBoundMessage)[responsesSlotBinding] = bind;
+            return copy;
+        });
+        return { list: changed ? list : msgs, changed };
+    };
+
+    const hydratedCore = hydrateList(opts.core).list;
+    const hydratedOrig = opts.originalMessages ? hydrateList(opts.originalMessages).list : undefined;
+    if (!opts.projection) {
+        return { core: hydratedCore, originalMessages: hydratedOrig };
+    }
+    const hydratedProjMsgs = hydrateList(opts.projection.msgs);
+    if (!hydratedProjMsgs.changed) {
+        return { core: hydratedCore, projection: opts.projection, originalMessages: hydratedOrig };
+    }
+    const customToolCallIds = new Set(opts.projection.customToolCallIds);
+    const byId = new Map<string, BiliMessage>();
+    for (const m of hydratedProjMsgs.list) {
+        if (m.id) byId.set(m.id, m);
+        const raw = m.rawResponsesItem as { type?: unknown; call_id?: unknown } | undefined;
+        if ((raw?.type === "custom_tool_call" || raw?.type === "custom_tool_call_output") && typeof raw.call_id === "string") {
+            customToolCallIds.add(raw.call_id);
+        }
+    }
+    const layout = opts.projection.layout.map((slot) => {
+        if (!slot.coreId || (slot.coreIds && slot.coreIds.length > 1)) return slot;
+        const msg = byId.get(slot.coreId);
+        if (!msg || msg.rawResponsesItem === undefined) return slot;
+        return { ...slot, original: seedItemForProjection(msg, customToolCallIds) };
+    });
+    return {
+        core: hydratedCore,
+        projection: { ...opts.projection, msgs: hydratedProjMsgs.list, customToolCallIds, layout },
+        originalMessages: hydratedOrig,
+    };
 }
 
 // Собирает полную проекцию для инкрементального хода из преамбулы, записей журнала и хвоста.
@@ -479,7 +690,11 @@ export function patchResponsesInputWithToolImages(projection: ResponsesProjectio
         byOriginal.set((message as BiliMessage).rawResponsesItem, rebuilt);
         byCall.set(`${rebuilt.type}:${message.toolCallId ?? ""}`, rebuilt);
     }
-    return mergeAdjacentConfigurationUpdates(input.map((item) => byOriginal.get(item) ?? byCall.get(`${item.type}:${item.call_id ?? ""}`) ?? item));
+    return mergeAdjacentConfigurationUpdates(
+        input
+            .filter((item) => !(item as OmittedReasoningItem)[omittedResponsesReasoning])
+            .map((item) => byOriginal.get(item) ?? byCall.get(`${item.type}:${item.call_id ?? ""}`) ?? item),
+    );
 }
 
 // #1999: same pre-codec re-voicing as patchResponsesInputWithToolImages above.
@@ -500,6 +715,7 @@ export function coreToResponsesWithToolImages(messages: CoreMessage[], customToo
             continue;
         }
         flush();
+        if (isUnsignedEgressReasoning(message)) continue;
         const rebuilt = rebuildToolImages(message);
         out.push(...(rebuilt ? [rebuilt] : coreToResponses([message], customToolCallIds)));
     }

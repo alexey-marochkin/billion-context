@@ -32,7 +32,6 @@ import {
     coreToAnthropic,
     coreToGoogle,
     coreToOpenai,
-    coreToResponses,
     extractSystem,
     googleToCore,
     healAnthropicSystemPositions,
@@ -67,6 +66,8 @@ import type { WireProtocol } from "../util.js";
 import { FORCE_TEXT_PROTOCOL, injectGoogleTool, injectOpenaiTool, injectResponsesTool, injectTool } from "./inject.js";
 import {
     buildIncrementalResponsesProjection,
+    coreToResponsesWithToolImages,
+    hydrateSessionResponsesSidecars,
     mergeAdjacentConfigurationUpdates,
     patchResponsesInputWithToolImages as patchResponsesInput,
     rebindResponsesProjection,
@@ -645,9 +646,17 @@ const responsesAdapter: WireLaneAdapter = {
 
     toWire(a: ToWireArgs): Record<string, unknown> {
         const laneState = a.laneState as ResponsesLaneState | undefined;
-        const projection = laneState?.projection;
         const src = a.parsed as Record<string, unknown>;
         const subscription = isSubscriptionResponses(a.billingUpstream ?? a.upstreamOrigin, a.headers);
+        const hydrated = hydrateSessionResponsesSidecars({
+            session: a.session,
+            model: a.model,
+            headers: a.headers,
+            core: a.core as BiliMessage[],
+            projection: laneState?.projection,
+            originalMessages: laneState?.originalMessages,
+        });
+        const projection = hydrated.projection;
         // #9382: responses delta lane — on CONTINUE, render only the
         // ledger-derived delta (the new items past the seed) and reference the
         // observed upstream response id (previous_response_id). The conversation
@@ -671,11 +680,11 @@ const responsesAdapter: WireLaneAdapter = {
         // #9121 ordering repair: re-mint the OUTBOUND-ONLY turn separators
         // against the original wire core (the record leg booked the pre-repair
         // core, so the separators live only on the wire view).
-        let core = a.core;
+        let core: BiliMessage[] = hydrated.core;
         if (isContinue) {
-            core = (a.core as BiliMessage[]).slice(delta!.tailFrom);
-        } else if (laneState?.originalMessages) {
-            core = repairResponsesAssistantOrdering(a.core, laneState.originalMessages).messages;
+            core = hydrated.core.slice(delta!.tailFrom);
+        } else if (hydrated.originalMessages) {
+            core = repairResponsesAssistantOrdering(hydrated.core, hydrated.originalMessages).messages as BiliMessage[];
         }
         // core -> responses wire input (projection rebuild, or the bare form).
         // #9438: reconcileIdlessProjection связывает позиции до восстановления исходного формата.
@@ -690,7 +699,7 @@ const responsesAdapter: WireLaneAdapter = {
         // never a client's own system/developer message.
         let rebuiltInput: string | ResponseInputItem[] = projection
             ? patchResponsesInput(projection, core)
-            : coreToResponses(systemToUser(core, (m) => isRenderedSummaryMessage(m)), new Set<string>());
+            : coreToResponsesWithToolImages(core, new Set<string>());
         if (typeof rebuiltInput === "string") {
             rebuiltInput = [{ type: "message", role: "user", content: rebuiltInput }];
         }
@@ -805,7 +814,7 @@ const responsesAdapter: WireLaneAdapter = {
 
     buildDecideSideBody(a: DecideSideBodyArgs): Record<string, unknown> {
         const src = a.parsed as Record<string, unknown>;
-        const base = coreToResponses(a.core, new Set<string>());
+        const base = coreToResponsesWithToolImages(a.core, new Set<string>());
         const promptItem = { type: "message", role: "user", content: a.promptText } as ResponseInputItem;
         const input = typeof base === "string" ? [promptItem] : [...base, promptItem];
         const sideBody: Record<string, unknown> = { ...src, input, tools: a.tools, stream: false, max_output_tokens: a.maxTokens };
