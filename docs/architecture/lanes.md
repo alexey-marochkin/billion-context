@@ -17,11 +17,11 @@ This module answers three questions per request: who carried it in (which host, 
 
 ## How it works
 
-**DevOS handoff (DSH `0.3.0-rc.5`).** For an enabled chat, `src/agent/dsh-handoff.ts` checks the destination budget in `agent/pre-step` before committing a new request header. The meter prices the DSH surface and pending input, not a possibly stale HTTP snapshot. It reserves output and headroom. A cold switch to `antigravity-acp` has an additional byte constraint.
+**DevOS handoff (DSH `0.3.0-rc.5`).** For an enabled chat, `src/agent/dsh-handoff.ts` checks the destination budget in `agent/pre-step` before committing a new request header. The meter prices the DSH surface and pending input, not a possibly stale HTTP snapshot. It reserves output and, except for `antigravity-acp`, extra headroom. The ACP adapter enforces its own byte limit.
 
 1. `dsh-compaction-disable.ts` keeps `compaction-basic` available with `auto: false`. Under pressure the plugin calls that preset's `compactRegion` once on a balanced prefix. The host retains the original events and recent tail.
 2. `dsh-native.ts` intercepts only the handoff's own `compaction` stream, scoped to the operation, session and abort signal. A separate list preserves historical user requests within budget. Selected text is kept directly if it fits, summarized via bounded tool-free `bili-summary` calls, or explicitly marked as local excerpts. DSH commits one checkpoint, not a series of proxy folds. See [limits and manual `/compact`](../clients.md#dsh-deepseek-harness).
-3. The next proxied turn uses `<sid>:dsh-cp:<compactionId>` from the latest DSH checkpoint metadata. Earlier blocks remain separate; `mNNNNN` is not a cross-generation reference. A provider `CONTEXT_WINDOW_EXCEEDED` can trigger one retry per step only after `replaceGeneration` advances and measured pressure falls below both the previous reading and the budget.
+3. The next proxied turn uses `<sid>:dsh-cp:<compactionId>` from the latest DSH checkpoint metadata. Earlier blocks remain separate; `mNNNNN` is not a cross-generation reference. `CONTEXT_WINDOW_EXCEEDED` or `AGY_PROMPT_TOO_LARGE` (Antigravity ACP only) can trigger one retry per step only after `replaceGeneration` advances, measured pressure drops and input fits the budget.
 
 **Host plugins (per host).** dsh shim (diverts anthropic-wire turns, openai shapes keep full resend — #3433) · pi entry-walker (omp re-exports the same entries) · opencode V1/V2 transform hooks · codex Responses-over-WebSocket · claude hook (lane token, #5095) · kimi / zcode native TOML lanes · workbuddy settings-file lane (pure wire, #7456). Each host lane has a `-native` bootstrap gate, and `native-intercept.ts` routes the host's fetch traffic to the proxy with attribution headers.
 

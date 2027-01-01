@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { createCore, defaultConfig, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import { migrate } from "../scripts/legacy-egress/migrate.js";
 import { combine } from "../scripts/legacy-egress/combine.js";
+import { prepareNudgeSnapshot } from "../scripts/legacy-egress/nudge.js";
 import { resolveDecompress, executeSearchContextTarget } from "../src/decompress-shared.js";
 import { createSession, getSession, _resetSessionsForTest } from "../src/session.js";
 import { handlePluginTool, _resetPluginStateForTest } from "../src/plugin.js";
@@ -69,6 +70,73 @@ function fixture(t: TestContext, toolText = "результат", sourceId = sid
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
     return { source, out, root, index: join(out, "index.db"), archive: join(out, "legacy-egress.db") };
 }
+
+// В отличие от переноса legacy, этот снимок содержит уже действующий журнал egress.
+function egressFixture(t: TestContext, extra = "") {
+    const root = mkdtempSync(join(tmpdir(), "egress-nudge-"));
+    t.after(() => rmSync(root, { force: true, recursive: true, maxRetries: 5 }));
+    const source = join(root, "копия.db"), out = join(root, "проверено");
+    for (const [k, v] of Object.entries({ BILI_CONFIG_FILE: join(root, "none.json"), BILI_ROLLOUT_EGRESS_PLANE: "1",
+        BILI_SESSIONS_DIR: join(root, "unused") })) {
+        const old = process.env[k];
+        process.env[k] = v;
+        t.after(() => { if (old === undefined) delete process.env[k]; else process.env[k] = old; });
+    }
+    const { db } = openSqliteDatabase(source, "node:sqlite");
+    try {
+        migrateSchema(db, { legacyTables: false });
+        db.exec(`INSERT INTO sessions(session_id,created_at,updated_at) VALUES('private',1,2);
+            INSERT INTO egress_flow(session_id,op_seq,row_type,rid,type,direction,payload,bytes,created_at)
+                VALUES('private',1,'I',1,'text','req','{}','а'||char(0)||'б',9007199254740993);
+            INSERT INTO egress_state(session_id,rid,msgid,pos,op_seq,tokens,type,direction,payload,bytes,created_at)
+                VALUES('private',1,'',0,1,1,'text','req','{}','а'||char(0)||'б',9007199254740993);
+            INSERT INTO egress_block_flow(session_id,op_seq,row_type,block_id,payload,created_at) VALUES('private',1,'I','b1','{}',1);
+            INSERT INTO egress_block_state(session_id,block_id,pos,op_seq,payload,created_at) VALUES('private','b1',0,1,'{}',1);
+            ${extra}`);
+    } finally { db.close(); }
+    return { root, source, out };
+}
+
+test("nudge: меняется только схема копии, сохраняются байты, большие числа и обе пары таблиц", async t => {
+    const { source, out } = egressFixture(t);
+    const original = readFileSync(source);
+    const report = await prepareNudgeSnapshot(source, out);
+    assert.deepEqual(readFileSync(source), original);
+    assert.deepEqual(JSON.parse(JSON.stringify(report.rows)), { sessions: 1, operations: 1, live: 1, blockOperations: 1, blocks: 1 });
+    assert.ok(!readFileSync(join(out, "report.json"), "utf8").includes("private"));
+    const { db } = openSqliteDatabase(join(out, "index.db"), "node:sqlite");
+    try {
+        migrateSchema(db, { legacyTables: false });
+        assert.ok(db.prepare(`SELECT 1 FROM egress_flow f JOIN egress_state s USING(session_id,rid)
+            WHERE f.nudge IS NULL AND f.created_at=9007199254740993 AND s.created_at=f.created_at
+            AND hex(f.bytes)='D0B000D0B1' AND hex(s.bytes)=hex(f.bytes)`).get());
+        assert.ok(db.prepare("SELECT 1 FROM egress_block_state JOIN egress_block_flow USING(session_id,block_id,op_seq) WHERE block_id='b1'").get());
+        db.exec("INSERT INTO egress_flow(session_id,op_seq,row_type,nudge,payload,created_at) VALUES('private',2,'U','{}','{}',2)");
+    } finally { db.close(); }
+    await assert.rejects(prepareNudgeSnapshot(source, out), /уже существует/);
+});
+
+for (const extra of ["ALTER TABLE egress_flow ADD COLUMN nudge TEXT", "DROP TABLE egress_block_state",
+    "ALTER TABLE egress_state DROP COLUMN direction", "PRAGMA user_version=13", "CREATE VIEW extra AS SELECT * FROM sessions"]) {
+    test(`nudge: не публикуем копию для чужой схемы: ${extra}`, async t => {
+        const { root, source, out } = egressFixture(t, extra);
+        const original = readFileSync(source);
+        await assert.rejects(prepareNudgeSnapshot(source, out), /исходный индекс egress/);
+        assert.deepEqual(readFileSync(source), original);
+        assert.deepEqual(readdirSync(root), ["копия.db"]);
+    });
+}
+
+test("nudge: рабочее имя, WAL и отключённая изоляция запрещены", async t => {
+    const { root, source, out } = egressFixture(t);
+    await assert.rejects(prepareNudgeSnapshot(join(root, "index.db"), out), /рабочий index.db/);
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    await assert.rejects(prepareNudgeSnapshot(source, out), /изолированные/);
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    writeFileSync(source + "-wal", "данные");
+    await assert.rejects(prepareNudgeSnapshot(source, out), /служебный файл/);
+    assert.equal(existsSync(out), false);
+});
 
 test("Миграция сохраняет порядок, байты фото, вызов инструмента, пропуски и чтение после перезапуска", async t => {
     const { source, out, index, archive } = fixture(t);

@@ -206,9 +206,9 @@ untouched except for header stamping.
 select a model and send a message. `agent/pre-step` checks the DSH history,
 previous tool schemas and pending input against the destination window, reserving
 space for the response. A provider change can matter even at the same window
-size, as can turning off 1M on Astra. Switching **to** `antigravity-acp` can
-trigger earlier because cold replay also has a byte limit. No prior HTTP
-snapshot is needed for this check.
+size, as can turning off 1M on Astra. When opening or switching **to**
+`antigravity-acp`, input may use the entire window minus the output reserve.
+The adapter checks the byte limit. No prior HTTP snapshot is needed.
 
 - If necessary, `compactRegion` replaces a balanced prefix with **one DSH
   checkpoint**, preserving the system head, recent tail and tool-call/result
@@ -229,8 +229,9 @@ snapshot is needed for this check.
 - The DSH log and earlier proxy blocks are retained separately. A checkpoint
   starts a new proxy generation; **do not use old `mNNNNN` references** to
   recover earlier messages in the new generation. Consult the original log or
-  earlier proxy session. A provider `CONTEXT_WINDOW_EXCEEDED` permits at most
-  one retry per step, only after a verified reduction below the input budget.
+  earlier proxy session. `CONTEXT_WINDOW_EXCEEDED` or, for Antigravity ACP only,
+  `AGY_PROMPT_TOO_LARGE` permits at most one retry per step, only after a
+  verified reduction that fits the input budget.
 
 **Manual proxy compression** is separate from the automatic handoff. When idle,
 use `/compact` (half the last window) or `/compact 200k` (a target, not an amount
@@ -1211,4 +1212,3 @@ returns `[Block … not found]`, new refs restart from m00001).
   eliminates kernel-version drift between agent and proxy; it does not rely
   on the plugin API being unable to mutate context (that capability varies
   by 2.x build).
-
