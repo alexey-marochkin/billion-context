@@ -2560,7 +2560,7 @@ test("#6587: both dark palettes bind color-scheme so native controls follow the 
     );
 });
 
-test("Проекция чата DSH: скрывает служебные метки egressPlane (<acp dir=\"res\"> и <bili-anchor>), не затрагивая примеры кода и исходные события", async () => {
+test("Проекция чата DSH: скрывает служебные метки ACP и якоря, не затрагивая код и исходные события", async (t) => {
     const code = await clientCode();
     const registrations: Array<{ id: string; factory: (require: (spec: string) => unknown) => Face }> = [];
     const sandbox: Record<string, unknown> = {
@@ -2594,10 +2594,12 @@ test("Проекция чата DSH: скрывает служебные мет�
     };
 
     const seenEvents: Array<Record<string, unknown>> = [];
+    let matchedEvent: Record<string, unknown> | undefined;
     const assistantDef: FakeDef = {
         kind: "assistant-step",
         match(ev) {
-            if (ev.type === "user/message" || ev.type === "assistant/live-chunk" || ev.type === "assistant/message" || ev.type === "tool/call" || ev.type === "tool/result") {
+            matchedEvent = ev;
+            if (ev.type === "user/message" || ev.type === "assistant/live-chunk" || ev.type === "assistant/message" || ev.type === "assistant/attempt" || ev.type === "tool/call" || ev.type === "tool/result") {
                 return { id: "1:1", role: "update" };
             }
             return null;
@@ -2658,11 +2660,12 @@ test("Проекция чата DSH: скрывает служебные мет�
             assert.ok(res !== null);
             const matchObj = { event: ev, role: "update", location: { kind: "step" } };
             r.definition.update({ start: matchObj, matches: [matchObj] }, matchObj);
+            assert.equal(seenEvents.at(-1), matchedEvent, "обработчики match и update получили одну и ту же проекцию");
         }
         return seenEvents.at(-1) as T;
     };
 
-    // 1. Живой стриминг: ведущий <acp dir="res"> срезается, чанк с одним <bili-anchor> становится пустым.
+    // 1. Живой стриминг: ведущая метка ACP срезается, чанк с одним якорем становится пустым.
     const rawLiveText = {
         seq: 1,
         type: "assistant/live-chunk",
@@ -2681,7 +2684,7 @@ test("Проекция чата DSH: скрывает служебные мет�
     assert.ok(((rawLiveText.data.chunk.text)).startsWith("\x3cacp "));
     assert.ok(((rawLiveAnchor.data.chunk.text)).startsWith("\x3cbili-anchor "));
 
-    // 2. Промежуточный шаг с tool-call + синтетический <bili-anchor>: пустой текстовый блок удаляется полностью.
+    // 2. Промежуточный шаг с tool-call и синтетическим якорем: пустой текстовый блок удаляется полностью.
     const intermediateStep = {
         seq: 3,
         type: "assistant/message",
@@ -2785,7 +2788,7 @@ test("Проекция чата DSH: скрывает служебные мет�
         assert.equal(dispatch(other), other, "похожий текст без источника subagent-settled не меняется");
     }
     const otherBlocks = { ...report, data: { ...report.data, content: [
-        { type: "text", text: prefix.replace('dir="res"', 'dir="req"') + markdown },
+        { type: "text", text: prefix.replace('dir="res"', 'dir="other"') + markdown },
         { type: "text", text: `Пример: ${anchor} внутри строки` },
         { type: "reasoning", text: anchor },
         { type: "image", text: anchor },
@@ -2828,6 +2831,109 @@ test("Проекция чата DSH: скрывает служебные мет�
         const event = { type: "assistant/live-chunk", data: { chunk } };
         assert.equal(dispatch(event), event, "поток не меняет код, неполные метки, подписи и обычные рассуждения");
     }
+
+    const tag = '\x3cacp dir="res" tokens="1" type="text"\x3em00884\x3c/acp\x3e';
+    const reasoningTag = '\x3cacp dir="res" tokens="8" type="reasoning"\x3em00649\x3c/acp\x3e';
+    const request = '\x3cacp tokens="1.2K" type="text" dir="req" time="2026-12-29 01:02:03"\x3em1\x3c/acp\x3e';
+    const response = '\x3cacp tokens="3" type="text" dir="res"\x3em123456789012345\x3c/acp\x3e';
+    const coordinates = { turn: 3, step: 2 };
+    const chunkEvent = <T extends object>(chunk: T, attemptId = "a") => ({
+        type: "assistant/live-chunk", data: { ...coordinates, attemptId, chunk },
+    });
+    const streamText = (text: string, index = 0, attemptId = "a") => {
+        const event = chunkEvent({ type: "text-delta", index, text }, attemptId);
+        const visible = dispatch(event);
+        assert.equal(dispatch(event), visible, "повтор маршрутизации не обрабатывает один чанк дважды");
+        assert.equal(event.data.chunk.text, text, "исходный чанк не мутирован");
+        return visible.data.chunk.text;
+    };
+
+    await t.test("Удаляет цепочки ведущих меток из ответов, попыток, завершённых блоков и отчётов дочерних агентов", () => {
+        const body = `    В \`desktop\` включён наш форк. Пример: \`${tag}\``;
+        for (const leading of [
+            tag + tag + "\n",
+            tag.replace("m00884", "m00648") + reasoningTag + "\r\n",
+            `${request}\r\n${response}\n${tag.replace('dir="res"', 'dir="req"')}\n`,
+            `${tag.replace('dir="res" ', "")}${request}${response}`,
+        ]) {
+            const block = { type: "text", text: leading + body };
+            const stream = [{ type: "text-chunks", index: 0, texts: [block.text] }];
+            for (const type of ["assistant/message", "assistant/attempt"]) {
+                const event = { type, data: { ...coordinates, message: { content: [block] }, stream } };
+                const clean = dispatch(event);
+                assert.equal(clean.data.message.content[0]!.text, body);
+                assert.equal(clean.data.stream, stream);
+            }
+            const end = chunkEvent({ type: "block-end", index: 0, block });
+            assert.equal(dispatch(end).data.chunk.block.text, body);
+            const child = { ...report, data: { ...report.data, content: [block] } };
+            assert.equal(dispatch(child).data.content[0]!.text, body);
+            assert.equal(block.text, leading + body);
+        }
+        for (const text of [`\`${tag}\``, ` ${tag}`, tag.replace("m00884", "m1234567890123456"), tag.replace('type="text"', 'type=""')]) {
+            const event = chunkEvent({ type: "block-end", index: 0, block: { type: "text", text } });
+            assert.equal(dispatch(event), event);
+        }
+        const blankLine = chunkEvent({ type: "block-end", index: 0, block: { type: "text", text: `${tag}\n\n${tag}` } });
+        assert.equal(dispatch(blankLine).data.chunk.block.text, `\n${tag}`, "после метки срезается не более одного перевода строки");
+    });
+
+    await t.test("Не показывает разделённую между чанками вторую метку и сохраняет примеры в продолжении текста", () => {
+        const parts = [tag + "\x3cac", "p", tag.slice(4), "\n", "В `desktop`", " пример `", tag, "`."];
+        assert.deepEqual(parts.map(text => streamText(text)), ["", "", "", "", "В `desktop`", " пример `", tag, "`."]);
+        dispatch(chunkEvent({ type: "block-start", index: 0, blockType: "text" }));
+        for (const char of `${request}\r\n${response}${reasoningTag}\r\n`) assert.equal(streamText(char), "");
+        assert.equal(streamText("    Отступ"), "    Отступ");
+        assert.equal(streamText(tag + "\n"), tag + "\n");
+    });
+
+    await t.test("Сразу возвращает неоднозначный префикс при первом несовпадении и не фильтрует остаток блока", () => {
+        for (const [head, tail] of [
+            ["\x3ca", ' href="x"\x3eссылка\x3c/a\x3e'], ["\x3cacp", " a=b\x3eтекст"], ["\x3c", "div"],
+            ['\x3cacp dir="re', "x"], ['\x3cacp tokens="1.', "K"], [tag.slice(0, -6), "!"],
+        ]) {
+            dispatch(chunkEvent({ type: "block-start", index: 0, blockType: "text" }));
+            assert.equal(streamText(head), "");
+            assert.equal(streamText(tail), head + tail);
+            assert.equal(streamText(tag), tag);
+        }
+        assert.equal(streamText(tag + "\r", 1), "");
+        assert.equal(streamText("Текст", 1), "\rТекст");
+        assert.equal(streamText(tag + "\n", 2), "");
+        assert.equal(streamText("\n", 2), "\n");
+    });
+
+    await t.test("Различает одновременно открытые блоки и попытки, сбрасывает префикс на границах", () => {
+        const start = chunkEvent({ type: "block-start", index: 3, blockType: "text" });
+        dispatch(start);
+        assert.equal(streamText("\x3cac", 3), "");
+        dispatch(start);
+        assert.equal(streamText("Текст", 4), "Текст");
+        assert.equal(streamText("Другой ответ", 3, "b"), "Другой ответ");
+        assert.equal(streamText(tag.slice(3) + "\nГотово", 3), "Готово");
+        assert.equal(streamText(tag, 4), tag);
+        assert.equal(streamText(tag, 3, "b"), tag);
+        for (const boundary of [
+            chunkEvent({ type: "block-end", index: 3, block: { type: "text", text: "\x3ca" } }),
+            chunkEvent({ type: "finish", reason: { kind: "stop" } }),
+            { type: "assistant/message", data: { ...coordinates, message: { content: [] }, stream: [] } },
+            { type: "assistant/attempt", data: { ...coordinates, stream: [] } },
+        ]) {
+            dispatch(chunkEvent({ type: "block-start", index: 3, blockType: "text" }));
+            assert.equal(streamText("\x3ca", 3), "");
+            assert.equal(dispatch(boundary), boundary);
+            assert.equal(streamText(tag + "\x3ca", 3), "");
+            dispatch(boundary);
+            assert.equal(streamText(tag.slice(2) + "Ответ", 3), "Ответ");
+        }
+        for (const key of ["signature", "thoughtSignature", "thinkingSignature"]) {
+            const block = { type: "text", text: tag + tag, [key]: "подпись" };
+            for (const chunk of [{ ...block, type: "text-delta", index: 5 }, { type: "block-end", index: 5, block }]) {
+                const event = chunkEvent(chunk);
+                assert.equal(dispatch(event), event);
+            }
+        }
+    });
 
     // 7. Выгрузка плагина восстанавливает оригинальные методы и пересобирает реестр.
     for (const fn of cleanups.splice(0).reverse()) fn();

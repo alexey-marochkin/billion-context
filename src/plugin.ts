@@ -4186,11 +4186,15 @@ export async function pipePluginChatWithStrip(
                 // leap ahead of a held tail.
                 if (v.length > 0) hadText = true;
                 if (field !== "content" && v.length > 0) sawThinking = true;
+                const index = typeof ch?.["index"] === "number" ? ch["index"] : ci;
+                // Первый непустой чанк видимого текста должен пройти через фильтр,
+                // чтобы зафиксировать проход позиции 0 для ведущей очистки цитат ACP.
+                const leadSettled = v.length === 0 || field !== "content" || (streams.get(`${field}:${index}`)?.filter.stats().outputChars ?? 0) > 0;
                 // An absorb-instructed request may carry a whole-field
                 // tool-call emission: route it to the filter so the
                 // whole-field decision runs (m00885). Degenerate-close
                 // residue (#2190) rides the same routing.
-                if (!mayStartRenderTag(v) && !mayStartMarkerLine(v) && !mayStartBiliInternal(v) && !mayStartDegenerateRenderTag(v) && !(absorbInstructed === true && mayStartToolCallEmission(v)) && !anyPending()) {
+                if (leadSettled && !mayStartRenderTag(v) && !mayStartMarkerLine(v) && !mayStartBiliInternal(v) && !mayStartDegenerateRenderTag(v) && !(absorbInstructed === true && mayStartToolCallEmission(v)) && !anyPending()) {
                     if (v.length > 0) {
                         keptText = true;
                         appendReply(field, typeof ch?.["index"] === "number" ? ch["index"] as number : ci, v);
@@ -4205,7 +4209,6 @@ export async function pipePluginChatWithStrip(
                     }
                     continue;
                 }
-                const index = typeof ch?.["index"] === "number" ? ch["index"] : ci;
                 const [released, pushedChanged] = pushField(field, index, v);
                 let clean = released;
                 let changed = pushedChanged;
@@ -4381,10 +4384,13 @@ export async function pipePluginChatWithStrip(
         }
         const raw = d[field] as string;
         if (field === "thinking" && raw.length > 0) sawThinking = true;
+        // Первый непустой чанк видимого текста должен пройти через фильтр,
+        // чтобы зафиксировать проход позиции 0 для ведущей очистки цитат ACP.
+        const leadSettled = raw.length === 0 || field !== "text" || (streams.get(`${field}:${index}`)?.filter.stats().outputChars ?? 0) > 0;
         // Whole-field tool-call emission on an absorb-instructed request
         // (m00885): the filter's field-start hold decides on the complete
         // field, so the fast path must not pre-empt it.
-        if (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending()) {
+        if (leadSettled && !mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending()) {
             if (raw.length > 0) {
                 appendReply(field, index, raw);
                 proseAcc += raw;
@@ -4518,10 +4524,13 @@ export async function pipePluginChatWithStrip(
                 // shares held-back state.
                 const field = p["thought"] === true ? "thinking" : "text";
                 const signed = typeof p["thoughtSignature"] === "string" && p["thoughtSignature"].length > 0;
+                // Первый непустой чанк видимого текста должен пройти через фильтр,
+                // чтобы зафиксировать проход позиции 0 для ведущей очистки цитат ACP.
+                const leadSettled = raw.length === 0 || field !== "text" || (streams.get(`${field}:${index}`)?.filter.stats().outputChars ?? 0) > 0;
                 // Whole-field tool-call emission on an absorb-instructed
                 // request (m00885) — see processOpenai. Degenerate-close
                 // residue (#2190) rides the same routing.
-                if (signed || (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending())) {
+                if (signed || (leadSettled && !mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending())) {
                     if (raw.length > 0) {
                         keptText = true;
                         appendReply(field, index, raw);
@@ -4861,8 +4870,11 @@ export async function pipePluginJsonlWithStrip(
         loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
         log?.(`[tag-echo] ${head}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
-    const textFilter = composeStreamFilters(createTagEchoFilterGated(onStrip), createMarkerLineFilter());
-    const reasonFilter = composeStreamFilters(createTagEchoFilterGated(onStrip), createMarkerLineFilter());
+    const onBiliDrop = (snippet: string) => {
+        loggerLog("warn", `[bili-artifact] stripped model-emitted internal artifact (commandcode plugin mode): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
+    };
+    const textFilter = composeStreamFilters(composeStreamFilters(createTagEchoFilterGated(onStrip), createMarkerLineFilter()), createBiliArtifactFilter(onBiliDrop));
+    const reasonFilter = composeStreamFilters(composeStreamFilters(createTagEchoFilterGated(onStrip), createMarkerLineFilter()), createBiliArtifactFilter(onBiliDrop));
     let sawTerminal = false;
     let visibleTextChars = 0;
     let finalFinishReason: string | undefined;
@@ -5249,7 +5261,7 @@ export async function pipePluginResponsesWithStrip(
     const onBiliDrop = (snippet: string) => {
         loggerLog("warn", `${who}[bili-artifact] stripped model-emitted internal artifact (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
-    const tagFilter = composeStreamFilters(
+    const makeTagFilter = () => composeStreamFilters(
         composeStreamFilters(
             createTagEchoFilterGated(onTagDrop, onResidueWarn, absorbInstructed, requestText),
             createMarkerLineFilter((snippet) => {
@@ -5258,6 +5270,7 @@ export async function pipePluginResponsesWithStrip(
         ),
         createBiliArtifactFilter(onBiliDrop),
     );
+    let tagFilter = makeTagFilter();
     // #673: turn-level observability for degenerate terminal turns.
     let sawFunctionCall = false;
     // #1685 witness feed: function_call items carry their name at
@@ -5359,6 +5372,7 @@ export async function pipePluginResponsesWithStrip(
         heldOutputIndex = undefined;
         heldResponseId = undefined;
         tagFilter.flush();
+        tagFilter = makeTagFilter();
         try {
             await reader.cancel();
         } catch {
@@ -5745,6 +5759,7 @@ export async function pipePluginResponsesWithStrip(
         // saw (an emptying tag echo): the retry's content is filtered from
         // scratch, so a partial tag there cannot swallow its opening characters.
         tagFilter.flush();
+        tagFilter = makeTagFilter();
         // The first attempt is terminal and its body is drained; close the
         // reader we are abandoning rather than leaving the socket held.
         try {
@@ -6094,7 +6109,9 @@ export async function pipePluginResponsesWithStrip(
                         // Whole-field emission head (m00885): the filter's
                         // field-start hold must see the first bytes. Degenerate
                         // close (#2190) rides the same routing.
-                        if (!retryRewritePending() && !mayStartRenderTag(delta) && !mayStartMarkerLine(delta) && !mayStartBiliInternal(delta) && !mayStartDegenerateRenderTag(delta) && !(absorbInstructed === true && mayStartToolCallEmission(delta)) && !tagFilter.pending()) {
+                        // Пока фильтр не выпустил хотя бы 1 байт видимого текста, первый
+                        // чанк идёт через tagFilter для фиксации позиции 0 ведущих цитат ACP.
+                        if (!retryRewritePending() && tagFilter.stats().outputChars > 0 && !mayStartRenderTag(delta) && !mayStartMarkerLine(delta) && !mayStartBiliInternal(delta) && !mayStartDegenerateRenderTag(delta) && !(absorbInstructed === true && mayStartToolCallEmission(delta)) && !tagFilter.pending()) {
                             proseAcc += delta;
                             visibleTextChars += delta.length;
                             fastPathChars += delta.length;

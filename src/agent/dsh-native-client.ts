@@ -1112,25 +1112,61 @@ function probeOrigin(onOrigin: (origin: string, key?: string) => void, onTheme?:
 // В сохранённой истории на стороне Host и в SessionEventSource метки остаются нетронутыми,
 // а UI чата (стриминг, готовые ответы, группировка промежуточных шагов turn-process,
 // копирование ответа и квитанции compress) получает очищенную экранную проекцию.
-const BILI_RES_ACP_PREFIX_RE = /^\x3cacp (?:dir="res" )?tokens="[0-9]+(?:\.[0-9]+)?K?" type="[^"<>\r\n]{1,64}"(?: time="\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")?\x3em\d{5,7}\x3c\/acp\x3e/;
+
+// Одна грамматика для готовой метки и её префикса. В потоке на месте любого
+// обязательного символа допустим конец чанка, но не несовпадающий символ.
+function biliAcpTagPattern(partial: boolean): string {
+    const atom = (pattern: string) => partial ? `(?:${pattern}|$)` : pattern;
+    const fixed = (text: string) => Array.from(text, c => atom(c === "#" ? "\\d" : c)).join("");
+    const dir = fixed('dir="re') + atom("[qs]") + fixed('"');
+    const digits = atom("[0-9]+");
+    const type = atom(/[^"\x3c\x3e\r\n]{1,64}/.source);
+    const time = fixed(' time="####-##-## ##:##:##"');
+    return fixed("\x3cacp ") + `(?:${dir}${fixed(" ")})?` + fixed('tokens="') + `${digits}(?:\\.${digits})?K?`
+        + fixed('" type="') + type + fixed('"') + `(?:${fixed(" ")}${dir})?(?:${time})?`
+        + fixed("\x3em") + atom("\\d{1,15}") + fixed("\x3c/acp\x3e");
+}
+const BILI_RES_ACP_TAG_PATTERN = biliAcpTagPattern(false);
+const BILI_RES_ACP_PREFIX_RE = new RegExp(`^(?:${BILI_RES_ACP_TAG_PATTERN}(?:\\r?\\n)?)+`);
+const BILI_RES_ACP_PENDING_RE = new RegExp(`^${biliAcpTagPattern(true)}$`);
 const BILI_ANCHOR_PATTERN = /\x3cbili-anchor rid="[1-9]\d{0,14}"\x3e\x3c\/bili-anchor\x3e/.source;
 const BILI_ANCHOR_SUFFIX_RE = new RegExp(`(?:${BILI_ANCHOR_PATTERN})+$`);
 const BILI_TOOL_ANCHOR_SUFFIX_RE = new RegExp(`(?:\\r?\\n)?(?:${BILI_ANCHOR_PATTERN})+(?=\\s*$)`);
 const BILI_REASONING_ANCHOR_RE = new RegExp(`^${BILI_ANCHOR_PATTERN}$`);
 const BILI_COMPRESS_RECEIPT_RE = /^\[Compress(?:ed|ion)\b/;
 
-function stripBiliAssistantDisplayText(text: string): string {
-    let next = text;
-    if (next.startsWith("\x3cacp ")) next = next.replace(BILI_RES_ACP_PREFIX_RE, "");
-    if (next.endsWith("\x3c/bili-anchor\x3e")) next = next.replace(BILI_ANCHOR_SUFFIX_RE, "");
-    return next;
+type LiveAcpPrefix = { pending: string; allowNewline: boolean; done: boolean };
+
+// Для живого блока храним только нераспознанный хвост. Перевод строки может
+// прийти отдельно от метки, в том числе двумя чанками. После текста фильтр отключается.
+function stripBiliAssistantDisplayText(text: string, prefix?: LiveAcpPrefix): string {
+    if (prefix?.done) return text;
+    let tail = prefix?.pending ? prefix.pending + text : text;
+    if (prefix?.allowNewline && tail !== "\r") {
+        tail = tail.replace(/^\r?\n/, "");
+        prefix.allowNewline = false;
+    }
+    const leading = tail.startsWith("\x3cacp ") && BILI_RES_ACP_PREFIX_RE.exec(tail);
+    if (leading) {
+        if (prefix) prefix.allowNewline = !leading[0].endsWith("\n");
+        tail = tail.slice(leading[0].length);
+    }
+    if (prefix) {
+        if (!tail || (prefix.allowNewline && tail === "\r") || (tail.startsWith("\x3c") && BILI_RES_ACP_PENDING_RE.test(tail))) {
+            prefix.pending = tail;
+            return "";
+        }
+        prefix.pending = "";
+        prefix.done = true;
+    }
+    return tail.endsWith("\x3c/bili-anchor\x3e") ? tail.replace(BILI_ANCHOR_SUFFIX_RE, "") : tail;
 }
 
 type DisplayContentMode = "assistant" | "subagent-settled" | "compress-tool";
 
 // В #9471 якорь приходит отдельным блоком reasoning. Совпадение внутри рассуждения
 // или подписанного блока не подтверждает, что это служебная метка.
-function projectBiliDisplayBlock(block: Record<string, unknown>, mode: DisplayContentMode | "live-delta"): Record<string, unknown> {
+function projectBiliDisplayBlock(block: Record<string, unknown>, mode: DisplayContentMode | "live-delta", prefix?: LiveAcpPrefix): Record<string, unknown> {
     const { type, text } = block;
     if (typeof text !== "string" || !text || block.signature !== undefined || block.thoughtSignature !== undefined || block.thinkingSignature !== undefined) return block;
     if ((mode === "assistant" && type === "reasoning") || (mode === "live-delta" && type === "reasoning-delta")) {
@@ -1138,7 +1174,7 @@ function projectBiliDisplayBlock(block: Record<string, unknown>, mode: DisplayCo
     }
     if (type !== (mode === "live-delta" ? "text-delta" : "text")) return block;
     const cleaned = mode !== "compress-tool"
-        ? stripBiliAssistantDisplayText(text)
+        ? stripBiliAssistantDisplayText(text, prefix)
         : text.includes("\x3cbili-anchor ") ? text.replace(BILI_TOOL_ANCHOR_SUFFIX_RE, "") : text;
     return cleaned === text ? block : { ...block, text: cleaned };
 }
@@ -1183,7 +1219,39 @@ function installBiliDisplayProjectionFilter(uiConversation: unknown): (() => voi
     const routeCache = new WeakMap<object, Set<{ definition: unknown; match: (ev: unknown) => unknown }>>();
     const wrappedDefs = new WeakSet<object>();
     const compressCallIds = new Set<string>();
+    const livePrefixes = new Map<string, LiveAcpPrefix>();
     const restorers: Array<() => void> = [];
+
+    // У живого события DSH есть attemptId, у сохранённого — только turn/step.
+    // Сброс по границе шага не должен задевать другие шаги и сессии.
+    const liveScope = (data: Record<string, unknown>, sessionId: unknown): string => {
+        const step = JSON.stringify([sessionId ?? data.sessionId, data.turn, data.step]);
+        return data.attemptId == null ? step : step + JSON.stringify([data.attemptId]);
+    };
+    const clearLiveScope = (scope: string): void => {
+        for (const key of livePrefixes.keys()) if (key.startsWith(scope)) livePrefixes.delete(key);
+    };
+
+    // У некоторых адаптеров нет block-start: первую дельту тоже считаем началом блока.
+    const livePrefix = (data: Record<string, unknown>, sessionId: unknown, chunk: Record<string, unknown>): LiveAcpPrefix | undefined => {
+        if (chunk.type === "finish") {
+            clearLiveScope(liveScope(data, sessionId));
+            return;
+        }
+        if (chunk.type !== "block-start" && chunk.type !== "block-end" && chunk.type !== "text-delta") return;
+        const key = `${liveScope(data, sessionId)}:${chunk.index}`;
+        if (chunk.type !== "text-delta") {
+            livePrefixes.delete(key);
+            return;
+        }
+        const current = livePrefixes.get(key);
+        if (current) return current;
+        // При обрыве связи попытка может пропасть без единого завершающего события.
+        if (livePrefixes.size >= 4096) livePrefixes.delete(livePrefixes.keys().next().value!);
+        const prefix = { pending: "", allowNewline: false, done: false };
+        livePrefixes.set(key, prefix);
+        return prefix;
+    };
 
     const observeEvent = (raw: unknown): void => {
         if (raw === null || typeof raw !== "object") return;
@@ -1203,7 +1271,7 @@ function installBiliDisplayProjectionFilter(uiConversation: unknown): (() => voi
         const cached = eventCache.get(raw);
         if (cached !== undefined) return cached;
 
-        const ev = raw as { type?: unknown; data?: Record<string, unknown> };
+        const ev = raw as { type?: unknown; sessionId?: unknown; data?: Record<string, unknown> };
         let result: object = raw;
         const data = ev.data;
         if (data && typeof data === "object") {
@@ -1215,15 +1283,17 @@ function installBiliDisplayProjectionFilter(uiConversation: unknown): (() => voi
                 const chunk = data.chunk as Record<string, unknown> | undefined;
                 if (chunk && typeof chunk === "object") {
                     const end = chunk.type === "block-end";
+                    const prefix = livePrefix(data, ev.sessionId, chunk);
                     const block = end ? chunk.block as Record<string, unknown> | undefined : chunk;
                     if (block && typeof block === "object") {
-                        const cleaned = projectBiliDisplayBlock(block, end ? "assistant" : "live-delta");
+                        const cleaned = projectBiliDisplayBlock(block, end ? "assistant" : "live-delta", prefix);
                         if (cleaned !== block) {
                             result = { ...ev, data: { ...data, chunk: end ? { ...chunk, block: cleaned } : cleaned } };
                         }
                     }
                 }
             } else if (ev.type === "assistant/message" || ev.type === "assistant/attempt") {
+                if (livePrefixes.size) clearLiveScope(liveScope(data, ev.sessionId));
                 const message = data.message as Record<string, unknown> | undefined;
                 const content = message?.content;
                 if (message && Array.isArray(content)) {
@@ -1258,6 +1328,8 @@ function installBiliDisplayProjectionFilter(uiConversation: unknown): (() => voi
         }
 
         eventCache.set(raw, result);
+        // Маршрут forEvent может передать уже очищенную копию в обёрнутый match.
+        if (result !== raw) eventCache.set(result, result);
         return result;
     };
 
@@ -1387,6 +1459,7 @@ function installBiliDisplayProjectionFilter(uiConversation: unknown): (() => voi
         for (let i = restorers.length - 1; i >= 0; i--) restorers[i]!();
         restorers.length = 0;
         compressCallIds.clear();
+        livePrefixes.clear();
         if (typeof events.refresh === "function") events.refresh();
     };
 }

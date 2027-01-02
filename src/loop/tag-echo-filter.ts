@@ -978,8 +978,341 @@ function headBlockCut(s: string): number {
     return -1;
 }
 
+// ─── Строго ведущие канонические цитатные эхо-метки ACP (позиция 0) ─────────
+// В режиме egressPlane ON (дефолт, #9484) эвристическая shape-guessing машина
+// отключена, но модели (например gpt-6.3-astra по Responses SSE) иногда
+// начинают ответ на позиции 0 с потокенного эха канонических меток из истории
+// (kernel/src/render-refs.ts: acpTag). Этот слой использует ТОЛЬКО точную
+// грамматику канонической метки строго на позиции 0 до первого не-меточного
+// байта и никогда не трогает позицию > 0 или неканонические теги (\x3cacp a=b\x3e).
+const LEADING_ACP_CITATION_MAX_BODY_LEN = 192;
+const LEADING_ACP_CITATION_BODY_RE = new RegExp(
+    '^\\x3cacp (?:dir="(?:req|res)" )?tokens="[0-9]+(?:\\.[0-9]+)?K?" type="[^"\\x3c\\x3e\\r\\n]{1,64}"(?: dir="(?:req|res)")?(?: time="\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}")?\\x3em\\d{1,15}\\x3c\\/acp\\x3e',
+);
+const JSON_LEADING_ACP_LT = "(?:\\x3c|\\\\u003[cC])";
+const JSON_LEADING_ACP_GT = "(?:\\x3e|\\\\u003[eE])";
+const JSON_LEADING_ACP_SLASH = "(?:\\/|\\\\\\/|\\\\u002[fF])";
+const JSON_LEADING_ACP_Q = '\\\\"';
+// Детектор ведущей канонической метки в позиции 0 строкового значения внутри
+// сериализованного JSON/SSE-фрейма (после `:"`, `,"` или `["`, с экранированными `\"`).
+const JSON_LEADING_ACP_CITATION_RE = new RegExp(
+    '[:\\[,]\\s*"' +
+        JSON_LEADING_ACP_LT +
+        "acp " +
+        "(?:dir=" + JSON_LEADING_ACP_Q + "(?:req|res)" + JSON_LEADING_ACP_Q + " )?" +
+        "tokens=" + JSON_LEADING_ACP_Q + "[0-9]+(?:\\.[0-9]+)?K?" + JSON_LEADING_ACP_Q + " " +
+        "type=" + JSON_LEADING_ACP_Q + '[^"\\\\\\x3c\\x3e\\r\\n]{1,64}' + JSON_LEADING_ACP_Q +
+        "(?: dir=" + JSON_LEADING_ACP_Q + "(?:req|res)" + JSON_LEADING_ACP_Q + ")?" +
+        "(?: time=" + JSON_LEADING_ACP_Q + "\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}" + JSON_LEADING_ACP_Q + ")?" +
+        JSON_LEADING_ACP_GT + "m\\d{1,15}" + JSON_LEADING_ACP_LT + JSON_LEADING_ACP_SLASH + "acp" + JSON_LEADING_ACP_GT,
+);
+const LEADING_ACP_TIME_MASK = '####-##-## ##:##:##"';
+
+// Возвращает длину канонической цитатной метки ACP без завершающего \r?\n,
+// если она стоит строго на позиции 0 строки s и не превышает предел длины; иначе 0.
+function matchLeadingAcpCitationBody(s: string): number {
+    if (!s.startsWith("\x3cacp ")) return 0;
+    const m = LEADING_ACP_CITATION_BODY_RE.exec(s);
+    if (!m || m[0].length > LEADING_ACP_CITATION_MAX_BODY_LEN) return 0;
+    return m[0].length;
+}
+
+// Проверяет, является ли код символа ASCII-цифрой 0..9.
+function isAsciiDigit(code: number): boolean {
+    return code >= 0x30 && code <= 0x39;
+}
+
+// Проверяет совпадение строки s с позиции pos с литералом lit:
+// возвращает "eof" для валидного неполного префикса, новый индекс при полном совпадении или -1.
+function matchLitOrPrefix(s: string, pos: number, lit: string): number | "eof" {
+    const rem = s.length - pos;
+    if (rem <= 0) return "eof";
+    const n = Math.min(rem, lit.length);
+    for (let i = 0; i < n; i++) {
+        if (s.charCodeAt(pos + i) !== lit.charCodeAt(i)) return -1;
+    }
+    return rem < lit.length ? "eof" : pos + lit.length;
+}
+
+// Проверяет выбор между двумя точными литералами (req/res) с поддержкой префикса.
+function matchAltOrPrefix(s: string, pos: number, a: string, b: string): number | "eof" {
+    const ra = matchLitOrPrefix(s, pos, a);
+    if (typeof ra === "number" && ra >= 0) return ra;
+    const rb = matchLitOrPrefix(s, pos, b);
+    if (typeof rb === "number" && rb >= 0) return rb;
+    return ra === "eof" || rb === "eof" ? "eof" : -1;
+}
+
+// Детерминированно (за O(n)) проверяет, является ли непустая строка s строгим
+// префиксом канонической цитатной метки ACP на позиции 0.
+function isLeadingAcpCitationPrefix(s: string): boolean {
+    if (s.length === 0 || s.length >= LEADING_ACP_CITATION_MAX_BODY_LEN) return false;
+    let pos: number | "eof" = matchLitOrPrefix(s, 0, "\x3cacp ");
+    if (pos === "eof") return true;
+    if (pos < 0) return false;
+    if (pos === s.length) return true;
+
+    if (s[pos] === "d") {
+        const rDir = matchLitOrPrefix(s, pos, 'dir="');
+        if (rDir === "eof") return true;
+        if (rDir < 0) return false;
+        const rVal = matchAltOrPrefix(s, rDir, 'req" ', 'res" ');
+        if (rVal === "eof") return true;
+        if (rVal < 0) return false;
+        pos = rVal;
+        if (pos === s.length) return true;
+    }
+
+    const rTok = matchLitOrPrefix(s, pos, 'tokens="');
+    if (rTok === "eof") return true;
+    if (rTok < 0) return false;
+    pos = rTok;
+    if (pos === s.length) return true;
+
+    const tokIntStart = pos;
+    while (pos < s.length && isAsciiDigit(s.charCodeAt(pos))) pos++;
+    if (pos === tokIntStart) return false;
+    if (pos === s.length) return true;
+
+    if (s[pos] === ".") {
+        pos++;
+        if (pos === s.length) return true;
+        const tokFracStart = pos;
+        while (pos < s.length && isAsciiDigit(s.charCodeAt(pos))) pos++;
+        if (pos === tokFracStart) return false;
+        if (pos === s.length) return true;
+    }
+
+    if (s[pos] === "K") {
+        pos++;
+        if (pos === s.length) return true;
+    }
+
+    const rTokEnd = matchLitOrPrefix(s, pos, '" ');
+    if (rTokEnd === "eof") return true;
+    if (rTokEnd < 0) return false;
+    pos = rTokEnd;
+    if (pos === s.length) return true;
+
+    const rType = matchLitOrPrefix(s, pos, 'type="');
+    if (rType === "eof") return true;
+    if (rType < 0) return false;
+    pos = rType;
+    if (pos === s.length) return true;
+
+    let typeLen = 0;
+    let typeClosed = false;
+    while (pos < s.length) {
+        const ch = s[pos];
+        if (ch === '"') {
+            pos++;
+            typeClosed = true;
+            break;
+        }
+        if (ch === "\x3c" || ch === "\x3e" || ch === "\r" || ch === "\n") return false;
+        typeLen++;
+        if (typeLen > 64) return false;
+        pos++;
+    }
+    if (!typeClosed) return true;
+    if (typeLen === 0) return false;
+    if (pos === s.length) return true;
+
+    if (s[pos] === " ") {
+        if (pos + 1 === s.length) return true;
+        if (s[pos + 1] === "d") {
+            const rDir2 = matchLitOrPrefix(s, pos, ' dir="');
+            if (rDir2 === "eof") return true;
+            if (rDir2 < 0) return false;
+            const rVal2 = matchAltOrPrefix(s, rDir2, 'req"', 'res"');
+            if (rVal2 === "eof") return true;
+            if (rVal2 < 0) return false;
+            pos = rVal2;
+            if (pos === s.length) return true;
+        }
+        if (s[pos] === " ") {
+            const rTime = matchLitOrPrefix(s, pos, ' time="');
+            if (rTime === "eof") return true;
+            if (rTime < 0) return false;
+            pos = rTime;
+            for (let i = 0; i < LEADING_ACP_TIME_MASK.length; i++) {
+                if (pos === s.length) return true;
+                const mask = LEADING_ACP_TIME_MASK[i];
+                if (mask === "#") {
+                    if (!isAsciiDigit(s.charCodeAt(pos))) return false;
+                } else if (s[pos] !== mask) {
+                    return false;
+                }
+                pos++;
+            }
+            if (pos === s.length) return true;
+        }
+    }
+
+    const rBody = matchLitOrPrefix(s, pos, "\x3em");
+    if (rBody === "eof") return true;
+    if (rBody < 0) return false;
+    pos = rBody;
+    if (pos === s.length) return true;
+
+    const refStart = pos;
+    while (pos < s.length && isAsciiDigit(s.charCodeAt(pos))) pos++;
+    const refLen = pos - refStart;
+    if (refLen === 0 || refLen > 15) return false;
+    if (pos === s.length) return true;
+
+    const rClose = matchLitOrPrefix(s, pos, "\x3c/acp\x3e");
+    return rClose === "eof";
+}
+
+// Срезает непрерывную ведущую цепочку из 1 и более канонических цитатных
+// эхо-меток ACP строго с позиции 0 до первого не-меточного байта.
+export function stripLeadingAcpCitations(text: string): string {
+    let pos = 0;
+    while (pos < text.length) {
+        const bodyLen = matchLeadingAcpCitationBody(pos === 0 ? text : text.slice(pos));
+        if (bodyLen === 0) break;
+        pos += bodyLen;
+        if (text[pos] === "\r" && text[pos + 1] === "\n") {
+            pos += 2;
+        } else if (text[pos] === "\n") {
+            pos += 1;
+        }
+    }
+    return pos === 0 ? text : text.slice(pos);
+}
+
+// Проверяет наличие ведущей канонической цитатной метки ACP на позиции 0 текста
+// или в начале строкового значения внутри сериализованного JSON/SSE-фрейма.
+export function containsLeadingAcpCitationText(s: string): boolean {
+    if (!s.includes("\x3cacp ") && !s.includes("\\u003cacp ") && !s.includes("\\u003Cacp ")) return false;
+    if (matchLeadingAcpCitationBody(s) > 0) return true;
+    const m = JSON_LEADING_ACP_CITATION_RE.exec(s);
+    return m !== null && m[0].length <= 256;
+}
+
+// Потоковый конечный автомат для точной очистки ведущих канонических эхо-меток
+// ACP строго с позиции 0; после первого не-меточного байта уходит в passthrough.
+export function createLeadingAcpCitationFilter(onDrop?: (snippet: string) => void): TagEchoFilter {
+    // Признак выхода за позицию 0: далее фильтр работает в полном passthrough.
+    let leadDone = false;
+    // Удержанный строгий префикс метки на позиции 0 (или одиночный \r при awaitingNl === "lf").
+    let leadBuf = "";
+    // Ожидание опционального \r?\n сразу после только что сброшенной канонической метки.
+    let awaitingNl: "none" | "opt" | "lf" = "none";
+    let droppedAny = false;
+    let notified = false;
+    let inputChars = 0;
+    let outputChars = 0;
+    let dropCount = 0;
+
+    const drop = (snippet: string) => {
+        droppedAny = true;
+        dropCount++;
+        if (onDrop && !notified) {
+            notified = true;
+            onDrop(snippet);
+        }
+    };
+
+    const process = (chunk: string): string => {
+        inputChars += chunk.length;
+        if (chunk.length === 0) return "";
+        if (leadDone) {
+            outputChars += chunk.length;
+            return chunk;
+        }
+        let out = "";
+        let work: string;
+        if (awaitingNl === "lf") {
+            // Предыдущий чанк завершился одиночным \r после полного тега.
+            if (chunk[0] === "\n") {
+                leadBuf = "";
+                awaitingNl = "none";
+                work = chunk.slice(1);
+            } else {
+                // Одиночный \r без \n не относится к (?:\r?\n)? — выпускаем как текст.
+                out = leadBuf + chunk;
+                leadBuf = "";
+                awaitingNl = "none";
+                leadDone = true;
+                outputChars += out.length;
+                return out;
+            }
+        } else {
+            work = leadBuf + chunk;
+            leadBuf = "";
+        }
+        while (work.length > 0) {
+            if (awaitingNl === "opt") {
+                if (work[0] === "\n") {
+                    work = work.slice(1);
+                    awaitingNl = "none";
+                    continue;
+                }
+                if (work[0] === "\r") {
+                    if (work.length === 1) {
+                        leadBuf = "\r";
+                        awaitingNl = "lf";
+                        work = "";
+                        break;
+                    }
+                    if (work[1] === "\n") {
+                        work = work.slice(2);
+                        awaitingNl = "none";
+                        continue;
+                    }
+                    leadDone = true;
+                    awaitingNl = "none";
+                    out += work;
+                    work = "";
+                    break;
+                }
+                awaitingNl = "none";
+            }
+            const bodyLen = matchLeadingAcpCitationBody(work);
+            if (bodyLen > 0) {
+                drop(work.slice(0, bodyLen));
+                work = work.slice(bodyLen);
+                awaitingNl = "opt";
+                continue;
+            }
+            if (isLeadingAcpCitationPrefix(work)) {
+                leadBuf = work;
+                work = "";
+                break;
+            }
+            leadDone = true;
+            out += work;
+            work = "";
+            break;
+        }
+        outputChars += out.length;
+        return out;
+    };
+
+    return {
+        push: process,
+        flush(): string {
+            let out = "";
+            if (leadBuf.length > 0) {
+                // Незавершённый префикс на обрыве потока сохраняется как обычный текст.
+                out = leadBuf;
+                leadBuf = "";
+                leadDone = true;
+            }
+            awaitingNl = "none";
+            outputChars += out.length;
+            return out;
+        },
+        dropped: () => droppedAny,
+        pending: () => leadBuf.length > 0 || awaitingNl !== "none",
+        stats: () => ({ inputChars, outputChars, dropped: droppedAny, dropCount }),
+    };
+}
+
 export function stripBiliArtifacts(text: string): string {
-    let out = text;
+    let out = stripLeadingAcpCitations(text);
     for (;;) {
         const span = nextChainSpan(out);
         if (span === null) break;
@@ -996,7 +1329,8 @@ export function containsBiliInternalText(s: string): boolean {
     return s.includes(TAG_OPEN)
         || s.includes(CHAIN_OPEN_ESCAPED)
         || s.includes(CODEX_FORGED_HANDOFF_HEADER)
-        || s.includes(FORGED_SUMMARY_HEADER);
+        || s.includes(FORGED_SUMMARY_HEADER)
+        || containsLeadingAcpCitationText(s);
 }
 
 function reEscape(s: string): string {
@@ -1031,7 +1365,10 @@ const HEAD_PREFIX_TAIL = new RegExp("(?:^|\n)(" + [...new Set([
  *  Coarse by design — a false positive costs one no-op filter pass, but
  *  skipping a chunk that carries or starts an artifact forwards it raw. */
 export function mayStartBiliInternal(s: string): boolean {
-    return containsBiliInternalText(s) || CHAIN_PARTIAL_TAIL.test(s) || HEAD_PREFIX_TAIL.test(s);
+    return containsBiliInternalText(s)
+        || CHAIN_PARTIAL_TAIL.test(s)
+        || HEAD_PREFIX_TAIL.test(s)
+        || isLeadingAcpCitationPrefix(s);
 }
 
 // #1760: classify a tail the streaming filters RELEASED at stream end. A
@@ -1056,7 +1393,9 @@ function tailHoldLen(s: string): number {
     return Math.max(m ? m[0].length : 0, h ? h[0].length : 0);
 }
 
-export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): TagEchoFilter {
+// Внутренний потоковый фильтр для били-носителей (\x3cbili-chain\x3e) и заголовков
+// поддельных сводок (без ведущей очистки цитатных меток ACP).
+function createBiliInternalArtifactFilter(onDrop?: (snippet: string) => void): TagEchoFilter {
     let buf = "";
     let swallowing = false;
     let droppedAny = false;
@@ -1144,6 +1483,24 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
         pending: () => buf.length > 0 || swallowing,
         stats: () => ({ inputChars, outputChars, dropped: droppedAny, dropCount }),
     };
+}
+
+// Объединяет exact-grammar очистку ведущих цитатных эхо-меток ACP на позиции 0
+// с очисткой внутренних артефактов bili (chain-носители и forged-заголовки).
+export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): TagEchoFilter {
+    let notified = false;
+    const notifyOnce = onDrop
+        ? (snippet: string) => {
+              if (!notified) {
+                  notified = true;
+                  onDrop(snippet);
+              }
+          }
+        : undefined;
+    return composeStreamFilters(
+        createLeadingAcpCitationFilter(notifyOnce),
+        createBiliInternalArtifactFilter(notifyOnce),
+    );
 }
 
 /** #9484 (owner ruling 2026-12-26): is the shape-guessing render-tag machine
